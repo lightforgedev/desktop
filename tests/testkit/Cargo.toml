@@ -11,6 +11,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell" }
+openshell-testkit = { git = "https://github.com/lightforgedev/OpenShell" }
 
 [workspace]

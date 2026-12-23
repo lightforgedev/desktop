@@ -5010,17 +5010,22 @@ fn startup_reconcile_retains_running_supervisor_for_running_sandbox_and_reaps_or
     ));
 }
 
-#[test]
-fn dedicated_supervisor_adoption_requires_the_existing_sandbox_binding() {
-    let sandbox = test_sandbox();
-    let config = runtime_config();
-    let (_, endpoint) = docker_supervisor_networking(&config).unwrap();
-    let mut companion = bollard::models::ContainerInspectResponse {
+pub fn retained_companion_fixture(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> bollard::models::ContainerInspectResponse {
+    let (_, endpoint) = docker_supervisor_networking(config).unwrap();
+    bollard::models::ContainerInspectResponse {
+        id: Some("retained-companion".into()),
+        state: Some(ContainerState {
+            running: Some(true),
+            ..Default::default()
+        }),
         image: Some(config.supervisor_image_id.clone()),
         config: Some(bollard::models::ContainerConfig {
             labels: Some(docker_auxiliary_container_labels(
-                &sandbox,
-                &config,
+                sandbox,
+                config,
                 LABEL_ISOLATION_ROLE_SUPERVISOR,
             )),
             env: Some(vec![format!(
@@ -5032,21 +5037,28 @@ fn dedicated_supervisor_adoption_requires_the_existing_sandbox_binding() {
         mounts: Some(vec![
             bollard::models::MountPoint {
                 typ: Some(bollard::models::MountPointTypeEnum::VOLUME),
-                name: Some(docker_channel_volume_name(&sandbox, &config)),
+                name: Some(docker_channel_volume_name(sandbox, config)),
                 destination: Some(BOUNDARY_MOUNT_PATH.to_string()),
                 rw: Some(false),
                 ..Default::default()
             },
             bollard::models::MountPoint {
                 typ: Some(bollard::models::MountPointTypeEnum::VOLUME),
-                name: Some(docker_supervisor_volume_name(&sandbox, &config)),
+                name: Some(docker_supervisor_volume_name(sandbox, config)),
                 destination: Some(SUPERVISOR_STATE_MOUNT_PATH.to_string()),
                 rw: Some(false),
                 ..Default::default()
             },
         ]),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn dedicated_supervisor_adoption_requires_the_existing_sandbox_binding() {
+    let sandbox = test_sandbox();
+    let config = runtime_config();
+    let mut companion = retained_companion_fixture(&sandbox, &config);
     validate_retained_docker_supervisor(&companion, &sandbox, &config).unwrap();
     companion.mounts.as_mut().unwrap()[0].name = Some("foreign-workload-channel".to_string());
     let error = validate_retained_docker_supervisor(&companion, &sandbox, &config).unwrap_err();

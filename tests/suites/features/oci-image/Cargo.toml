@@ -17,6 +17,6 @@ path = "tests/oci_image.rs"
 harness = false
 
 [dependencies]
-container-engine-support = { git = "https://github.com/ai-openshell/openshell" }
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell" }
+container-engine-support = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-testkit = { git = "https://github.com/lightforgedev/OpenShell" }
 tempfile = "3"

@@ -114,8 +114,11 @@ When restarting after the main process exits, the workload container may still
 be running to retain control access. A new session with a newer authentication
 epoch stops that container before rotating the sandbox bootstrap, TLS material,
 runtime descriptor, and supervisor credentials together. The container and its
-workspace volume are retained. Same-session gateway reconnects refresh only the
-supervisor credentials; stale session requests cannot stop the active workload.
+workspace volume are retained. A same-image gateway restart can re-adopt the
+verified live dedicated supervisor for the current generation. If the companion
+is missing, stopped, or fails verification, the driver refuses the retained start
+before folder replay. The authenticated boundary owns the freeze and termination
+deadline. Stale session requests cannot stop the active workload.
 
 ## Corporate Proxy Egress
 

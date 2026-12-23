@@ -14,23 +14,23 @@ repository = "https://github.com/NVIDIA/OpenShell"
 
 [workspace.dependencies]
 # All workspaces lock the OpenShell crates to the revision in flake.lock.
-openshell-core = { git = "https://github.com/ai-openshell/openshell", default-features = false }
-openshell-isolation-interface = { git = "https://github.com/ai-openshell/openshell" }
-openshell-sandbox-backend = { git = "https://github.com/ai-openshell/openshell" }
-openshell-otel = { git = "https://github.com/ai-openshell/openshell" }
-openshell-driver-sdk = { git = "https://github.com/ai-openshell/openshell" }
-openshell-driver-launch = { git = "https://github.com/ai-openshell/openshell" }
-openshell-otel-test-support = { git = "https://github.com/ai-openshell/openshell" }
-openshell-policy = { git = "https://github.com/ai-openshell/openshell" }
-openshell-vfio = { git = "https://github.com/ai-openshell/openshell" }
-openshell-crypto = { git = "https://github.com/ai-openshell/openshell", default-features = false, features = ["aws-lc"] }
-openshell-bootstrap = { git = "https://github.com/ai-openshell/openshell" }
-openshell-ocsf = { git = "https://github.com/ai-openshell/openshell" }
-openshell-server = { git = "https://github.com/ai-openshell/openshell", default-features = false }
-openshell-supervisor = { git = "https://github.com/ai-openshell/openshell", default-features = false }
-openshell-supervisor-network = { git = "https://github.com/ai-openshell/openshell", default-features = false }
-openshell-supervisor-process = { git = "https://github.com/ai-openshell/openshell" }
-openshell-supervisor-control = { git = "https://github.com/ai-openshell/openshell" }
+openshell-core = { git = "https://github.com/lightforgedev/OpenShell", default-features = false }
+openshell-isolation-interface = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-sandbox-backend = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-otel = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-driver-sdk = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-driver-launch = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-otel-test-support = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-policy = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-vfio = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-crypto = { git = "https://github.com/lightforgedev/OpenShell", default-features = false, features = ["aws-lc"] }
+openshell-bootstrap = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-ocsf = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-server = { git = "https://github.com/lightforgedev/OpenShell", default-features = false }
+openshell-supervisor = { git = "https://github.com/lightforgedev/OpenShell", default-features = false }
+openshell-supervisor-network = { git = "https://github.com/lightforgedev/OpenShell", default-features = false }
+openshell-supervisor-process = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-supervisor-control = { git = "https://github.com/lightforgedev/OpenShell" }
 openshell-container-runtime = { path = "crates/openshell-container-runtime" }
 openshell-driver-docker = { path = "crates/openshell-driver-docker" }
 openshell-driver-podman = { path = "crates/openshell-driver-podman" }

@@ -495,6 +495,7 @@ pub struct DockerComputeDriver {
 
 pub(crate) enum DockerControlProcess {
     Dedicated {
+        supervisor_id: String,
         shutdown: Option<oneshot::Sender<()>>,
         intentional_shutdown: Arc<AtomicBool>,
         task: JoinHandle<()>,
@@ -2535,30 +2536,26 @@ impl DockerComputeDriver {
         &self,
         container: &ContainerSummary,
         generation: &openshell_core::sandbox_generation::SandboxGenerationId,
-    ) -> Result<bool, Status> {
+    ) -> Result<(), Status> {
         let sandbox = sandbox_from_container_summary(container)
             .ok_or_else(|| Status::failed_precondition("managed Docker sandbox has no identity"))?;
-        if self
-            .control_processes
-            .lock()
-            .await
-            .get(&sandbox.id)
-            .is_some_and(DockerControlProcess::is_active)
-        {
-            return Ok(true);
-        }
+        let unavailable = || {
+            Status::failed_precondition(
+                "retained Docker sandbox requires a live dedicated supervisor",
+            )
+        };
         let name = format!("{}-supervisor", container_name_for_sandbox(&sandbox));
         let companion = match self.docker.inspect_container(&name, None).await {
             Ok(companion) => companion,
-            Err(error) if is_not_found_error(&error) => return Ok(false),
+            Err(error) if is_not_found_error(&error) => return Err(unavailable()),
             Err(error) => return Err(internal_status("inspect retained Docker supervisor", error)),
         };
-        if companion
-            .state
-            .as_ref()
-            .is_none_or(|state| state.running != Some(true))
-        {
-            return Ok(false);
+        if companion.state.as_ref().is_none_or(|state| {
+            state.running != Some(true)
+                || state.paused == Some(true)
+                || state.restarting == Some(true)
+        }) {
+            return Err(unavailable());
         }
         if read_docker_runtime_descriptor(&sandbox.id, &self.config)
             .await?
@@ -2572,6 +2569,19 @@ impl DockerComputeDriver {
         let supervisor_id = companion.id.ok_or_else(|| {
             Status::failed_precondition("retained Docker supervisor has no container ID")
         })?;
+        if let Some(process) = self.control_processes.lock().await.get(&sandbox.id)
+            && process.is_active()
+        {
+            return match process {
+                DockerControlProcess::Dedicated {
+                    supervisor_id: tracked,
+                    ..
+                } if tracked == &supervisor_id => Ok(()),
+                _ => Err(Status::failed_precondition(
+                    "retained Docker supervisor differs from the active monitor",
+                )),
+            };
+        }
         let workload_id = summary_container_target(container).ok_or_else(|| {
             Status::failed_precondition("managed Docker sandbox has no container ID")
         })?;
@@ -2582,7 +2592,7 @@ impl DockerComputeDriver {
             monitor_docker_supervisor(supervisor_id, failure_context),
         )
         .await;
-        Ok(true)
+        Ok(())
     }
 
     async fn ensure_control_process_for_container(
@@ -3003,6 +3013,13 @@ impl DockerComputeDriver {
         if !container_state_needs_start(state) {
             adopt_or_verify_docker_start_generation(resolved_sandbox_id, &self.config, generation)
                 .await?;
+            let dedicated = control_transport == DockerControlTransport::DedicatedVolume;
+            if dedicated {
+                // Dedicated replacement requires a signed takeover. Until that
+                // path exists, leave an unverifiable runtime to the boundary.
+                self.adopt_live_dedicated_supervisor(&container, generation)
+                    .await?;
+            }
             if let Err(status) = self
                 .replay_connected_folders(resolved_sandbox_id, sandbox_name, connected_folders)
                 .await
@@ -3013,11 +3030,7 @@ impl DockerComputeDriver {
                     .await?;
                 return Err(status);
             }
-            if control_transport == DockerControlTransport::DedicatedVolume
-                && self
-                    .adopt_live_dedicated_supervisor(&container, generation)
-                    .await?
-            {
+            if dedicated {
                 return Ok(true);
             }
             if launch_authentication.is_empty() {
@@ -3199,10 +3212,12 @@ impl DockerComputeDriver {
             Ok(Some(stopped)) => stopped,
             Ok(None) => return Ok(RetainedWorkload::Missing),
             Err(error) => {
-                // The workload may still be running; keep it reachable.
-                if let Err(restore) = self
-                    .ensure_control_process_for_container(container, control_transport)
-                    .await
+                // Shared supervision supports signed replacement even if
+                // Docker could not confirm the workload stopped.
+                if control_transport == DockerControlTransport::SharedBind
+                    && let Err(restore) = self
+                        .ensure_control_process_for_container(container, control_transport)
+                        .await
                 {
                     warn!(%sandbox_id, error = %restore, "Failed to restore Docker supervisor after retained workload stop failed");
                 }
@@ -6571,6 +6586,7 @@ fn monitor_docker_supervisor(
     let (shutdown, mut shutdown_requested) = oneshot::channel();
     let intentional_shutdown = Arc::new(AtomicBool::new(false));
     let monitored_shutdown = intentional_shutdown.clone();
+    let tracked_supervisor_id = supervisor_id.clone();
     let monitored_docker = failure_context.docker.clone();
     let task = tokio::spawn(async move {
         let remove_supervisor = || {
@@ -6643,6 +6659,7 @@ fn monitor_docker_supervisor(
         }
     });
     DockerControlProcess::Dedicated {
+        supervisor_id: tracked_supervisor_id,
         shutdown: Some(shutdown),
         intentional_shutdown,
         task,
@@ -6901,6 +6918,7 @@ async fn stop_docker_control_process(process: DockerControlProcess) {
             mut shutdown,
             intentional_shutdown,
             task,
+            ..
         } => {
             intentional_shutdown.store(true, Ordering::Release);
             if let Some(shutdown) = shutdown.take() {
