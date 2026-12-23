@@ -2278,7 +2278,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-bootstrap"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "bytes",
  "miette",
@@ -2295,7 +2295,7 @@ dependencies = [
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2335,7 +2335,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
@@ -2353,7 +2353,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "h2",
  "hyper",
@@ -2368,7 +2368,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "hickory-proto",
  "miette",
@@ -2383,7 +2383,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "miette",
  "noyalib",
@@ -2396,7 +2396,7 @@ dependencies = [
 [[package]]
 name = "openshell-providers"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "glob",
  "noyalib",
@@ -2412,7 +2412,7 @@ dependencies = [
 [[package]]
 name = "openshell-sdk"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2440,7 +2440,7 @@ dependencies = [
 [[package]]
 name = "openshell-spiffe"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2451,7 +2451,7 @@ dependencies = [
 [[package]]
 name = "openshell-testkit"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "clap",
  "futures",
@@ -2482,7 +2482,7 @@ dependencies = [
 [[package]]
 name = "openshell-testkit-macros"
 version = "0.0.0"
-source = "git+https://github.com/lightforgedev/OpenShell#b5e9bea8d723cafb53d32c936919c8e2edc655d8"
+source = "git+https://github.com/lightforgedev/OpenShell#73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a"
 dependencies = [
  "proc-macro2",
  "quote",
