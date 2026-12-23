@@ -76,8 +76,9 @@ configuration cannot select or override them.
 The driver validates the proxy URL and cross-field relationships at gateway
 startup. It bounded-reads proxy credentials and the PEM CA bundle before use.
 Missing, unreadable, empty, oversized, malformed, or certificate-free CA files
-fail closed. A CA bundle requires `https_proxy`, although the proxy URL may be
-`http://` when the proxy intercepts destination TLS.
+fail closed. An `http://` proxy can use the bundle for intercepted destination TLS.
+Omit `https_proxy` to use the bundle as additional trust for direct,
+inspected connections to private upstreams.
 
 For each supervisor launch, Docker copies the credential and CA contents into
 the existing supervisor-only named volume. It passes only the fixed container
@@ -88,8 +89,10 @@ support and keeps host paths out of workload container metadata.
 
 The supervisor trusts the configured CA for its TLS connection to an HTTPS
 proxy and for destination certificates re-signed by a TLS-intercepting proxy.
-It also includes the corporate root in the generated combined trust bundle
-used by workload processes.
+With no proxy URL, the driver stages the direct CA bundle together with any
+gateway-configured additional destination CAs and passes it through the
+supervisor's `--additional-ca-bundle` option. The supervisor includes these
+anchors in the generated trust bundle used by workload processes.
 
 ## Identity and Workspace
 

@@ -275,8 +275,8 @@ pub struct DockerComputeConfig {
     #[serde(flatten)]
     pub upstream_proxy: UpstreamProxyConfig,
 
-    /// Gateway-host PEM CA bundle trusted for the corporate proxy and for
-    /// server certificates re-signed by a TLS-intercepting proxy.
+    /// Gateway-host PEM CA bundle for a corporate proxy or, without a proxy,
+    /// for direct connections to private upstreams.
     pub proxy_ca_bundle: Option<PathBuf>,
     /// Policy DNS IPv6 egress mode and NAT64 prefixes supplied to the
     /// supervisor.
@@ -5200,7 +5200,15 @@ async fn docker_supervisor_bundle_archive(
             &contents,
         )?;
     }
-    append_docker_proxy_ca_bundle(&mut archive, config.proxy_ca_bundle.as_deref())?;
+    let destination_ca = config
+        .network_trust
+        .as_ref()
+        .filter(|_| config.upstream_proxy.https_proxy.is_none());
+    append_docker_proxy_ca_bundle(
+        &mut archive,
+        config.proxy_ca_bundle.as_deref(),
+        destination_ca,
+    )?;
     archive
         .into_inner()
         .map_err(|error| Status::internal(format!("finish Docker supervisor archive: {error}")))
@@ -5209,6 +5217,7 @@ async fn docker_supervisor_bundle_archive(
 fn append_docker_proxy_ca_bundle(
     archive: &mut tar::Builder<Vec<u8>>,
     path: Option<&Path>,
+    destination_ca: Option<&NetworkSupervisorTrustBundle>,
 ) -> Result<(), Status> {
     let Some(path) = path else {
         return Ok(());
@@ -5216,16 +5225,28 @@ fn append_docker_proxy_ca_bundle(
     let path = path
         .to_str()
         .ok_or_else(|| Status::failed_precondition("proxy_ca_bundle must be valid UTF-8"))?;
-    let contents =
+    let mut contents =
         openshell_core::driver_utils::read_upstream_proxy_ca_bundle_file(path, "proxy_ca_bundle")
-            .map_err(Status::failed_precondition)?;
+            .map_err(Status::failed_precondition)?
+            .into_bytes();
+    if let Some(bundle) = destination_ca {
+        bundle.verify_artifact().map_err(|error| {
+            Status::failed_precondition(format!(
+                "verify gateway-owned network additional CA artifact: {error}"
+            ))
+        })?;
+        if !contents.ends_with(b"\n") {
+            contents.push(b'\n');
+        }
+        contents.extend_from_slice(bundle.normalized_pem());
+    }
     append_docker_archive_file(
         archive,
         "upstream-proxy-ca-bundle.pem",
         0o644,
         SUPERVISOR_UID,
         SUPERVISOR_GID,
-        contents.as_bytes(),
+        &contents,
     )
 }
 
@@ -5843,9 +5864,12 @@ async fn spawn_docker_control_process(
     command.extend(config.ipv6_egress.supervisor_args());
     let runtime_initiated = read_docker_runtime_descriptor(&sandbox.id, config).await?
         .is_some_and(|descriptor| matches!(descriptor.transport, openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedUnix { .. }));
-    command.extend(docker_network_trust_supervisor_args(
-        config.network_trust.as_ref(),
-    ));
+    // The pinned supervisor accepts one additional CA bundle. CA-only driver
+    // configuration already includes any gateway-owned anchors in its archive.
+    let separate_network_trust = config.network_trust.as_ref().filter(|_| {
+        config.proxy_ca_bundle.is_none() || config.upstream_proxy.https_proxy.is_some()
+    });
+    command.extend(docker_network_trust_supervisor_args(separate_network_trust));
     let mut supervisor_mounts = vec![
         Mount {
             target: Some(BOUNDARY_MOUNT_PATH.to_string()),
@@ -5884,7 +5908,7 @@ async fn spawn_docker_control_process(
         });
     }
 
-    if let Some(bundle) = config.network_trust.as_ref() {
+    if let Some(bundle) = separate_network_trust {
         supervisor_mounts.push(docker_network_trust_supervisor_mount(bundle)?);
     }
     if let Some(socket) = config.provider_spiffe_workload_api_socket.as_ref() {
@@ -6821,11 +6845,6 @@ fn validate_docker_proxy_ca_bundle(config: &DockerComputeConfig) -> CoreResult<(
     if path.as_os_str().is_empty() {
         return Err(Error::config("proxy_ca_bundle must not be empty when set"));
     }
-    if config.upstream_proxy.https_proxy.is_none() {
-        return Err(Error::config(
-            "proxy_ca_bundle is set but no https_proxy is configured",
-        ));
-    }
     let path = path
         .to_str()
         .ok_or_else(|| Error::config("proxy_ca_bundle must be valid UTF-8"))?;
@@ -6858,8 +6877,13 @@ fn docker_upstream_proxy_cli_args(
         args.push("--upstream-proxy-connect-by-hostname".to_string());
     }
     if proxy_ca_bundle_configured {
+        let flag = if config.https_proxy.is_some() {
+            "--upstream-proxy-ca-bundle"
+        } else {
+            "--additional-ca-bundle"
+        };
         args.extend([
-            "--upstream-proxy-ca-bundle".to_string(),
+            flag.to_string(),
             SUPERVISOR_PROXY_CA_BUNDLE_MOUNT_PATH.to_string(),
         ]);
     }

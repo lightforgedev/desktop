@@ -412,11 +412,9 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 
     let mut without_proxy = valid.clone();
     without_proxy.upstream_proxy.https_proxy = None;
-    let error = without_proxy
+    without_proxy
         .validate_configuration(gateway_bind_address)
-        .expect_err("a CA bundle without a proxy must fail");
-    assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+        .expect("a valid CA bundle can add trust for a direct connection");
 
     let mut empty_path = valid.clone();
     empty_path.proxy_ca_bundle = Some(PathBuf::new());
@@ -443,23 +441,24 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 }
 
 #[tokio::test]
-async fn docker_constructor_rejects_proxy_ca_bundle_without_proxy() {
+async fn docker_constructor_rejects_invalid_ca_bundle_without_proxy() {
     let directory = TempDir::new().expect("create CA directory");
-    let mut config = DockerComputeConfig {
+    let malformed = directory.path().join("malformed.pem");
+    fs::write(&malformed, "not a certificate").unwrap();
+    let config = DockerComputeConfig {
         socket_path: Some(directory.path().join("unused-docker.sock")),
-        proxy_ca_bundle: Some(write_test_proxy_ca_bundle(&directory)),
+        proxy_ca_bundle: Some(malformed),
         ..DockerComputeConfig::default()
     };
-    config.upstream_proxy.https_proxy = None;
 
     let Err(error) =
         DockerComputeDriver::new("127.0.0.1:17670".parse().unwrap(), "info", &config, None).await
     else {
-        panic!("constructor must reject incoherent proxy CA configuration before Docker I/O");
+        panic!("constructor must reject invalid CA configuration before Docker I/O");
     };
 
     assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+    assert!(error.to_string().contains("no PEM certificate"), "{error}");
 }
 
 #[test]
@@ -483,6 +482,14 @@ fn docker_proxy_ca_bundle_uses_fixed_supervisor_path() {
         "gateway-host paths must not appear in supervisor argv: {args:?}"
     );
 
+    assert_eq!(
+        docker_upstream_proxy_cli_args(&UpstreamProxyConfig::default(), true),
+        [
+            "--additional-ca-bundle".to_string(),
+            SUPERVISOR_PROXY_CA_BUNDLE_MOUNT_PATH.to_string(),
+        ]
+    );
+
     let args = docker_upstream_proxy_cli_args(&proxy, false);
     assert!(!args.iter().any(|arg| arg == "--upstream-proxy-ca-bundle"));
 }
@@ -494,7 +501,8 @@ fn docker_proxy_ca_bundle_is_staged_in_supervisor_archive() {
     let expected = fs::read_to_string(&ca_bundle).unwrap();
     let mut builder = tar::Builder::new(Vec::new());
 
-    append_docker_proxy_ca_bundle(&mut builder, Some(&ca_bundle)).expect("append proxy CA bundle");
+    append_docker_proxy_ca_bundle(&mut builder, Some(&ca_bundle), None)
+        .expect("append proxy CA bundle");
     let archive = builder.into_inner().expect("finish proxy CA archive");
     let mut archive = tar::Archive::new(archive.as_slice());
     let mut entries = archive.entries().unwrap();
@@ -511,6 +519,46 @@ fn docker_proxy_ca_bundle_is_staged_in_supervisor_archive() {
     entry.read_to_string(&mut actual).unwrap();
     assert_eq!(actual, expected);
     assert!(entries.next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_direct_ca_archive_includes_verified_gateway_anchors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().unwrap();
+    let ca = write_test_proxy_ca_bundle(&directory);
+    let gateway_dir = TempDir::new().unwrap();
+    let gateway_ca = write_test_proxy_ca_bundle(&gateway_dir);
+    let mut expected = fs::read(&ca).unwrap();
+    if !expected.ends_with(b"\n") {
+        expected.push(b'\n');
+    }
+    let gateway_pem = fs::read(&gateway_ca).unwrap();
+    expected.extend_from_slice(&gateway_pem);
+    fs::set_permissions(&gateway_ca, fs::Permissions::from_mode(0o444)).unwrap();
+    let gateway_bundle =
+        NetworkSupervisorTrustBundle::new(gateway_pem, 1, "sha256:test", gateway_ca.clone());
+    let mut builder = tar::Builder::new(Vec::new());
+    append_docker_proxy_ca_bundle(&mut builder, Some(&ca), Some(&gateway_bundle)).unwrap();
+    let contents = builder.into_inner().unwrap();
+    let mut archive = tar::Archive::new(contents.as_slice());
+    let mut actual = Vec::new();
+    archive
+        .entries()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut actual)
+        .unwrap();
+    assert_eq!(actual, expected);
+
+    fs::set_permissions(&gateway_ca, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let error = append_docker_proxy_ca_bundle(&mut builder, Some(&ca), Some(&gateway_bundle))
+        .expect_err("gateway CA artifact changes must fail closed");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }
 
 #[test]
