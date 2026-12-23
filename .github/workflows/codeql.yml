@@ -5,7 +5,7 @@ name: CodeQL
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, lightforge-main]
   schedule:
     - cron: "29 5 * * 1"
   workflow_dispatch:

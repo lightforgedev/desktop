@@ -17,7 +17,7 @@ path = "tests/transparent_tcp.rs"
 harness = false
 
 [dependencies]
-host-server-support = { git = "https://github.com/ai-openshell/openshell" }
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell" }
-sandbox-clients-support = { git = "https://github.com/ai-openshell/openshell" }
+host-server-support = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-testkit = { git = "https://github.com/lightforgedev/OpenShell" }
+sandbox-clients-support = { git = "https://github.com/lightforgedev/OpenShell" }
 tokio = { version = "1", features = ["time"] }

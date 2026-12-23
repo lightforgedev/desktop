@@ -17,5 +17,5 @@ path = "tests/injection.rs"
 harness = false
 
 [dependencies]
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell" }
+openshell-testkit = { git = "https://github.com/lightforgedev/OpenShell" }
 serde_json = "1"

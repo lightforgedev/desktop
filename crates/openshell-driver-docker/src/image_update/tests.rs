@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::tests::{
-    runtime_config, test_driver_with_config, test_launch_authentication, test_sandbox,
-    test_workload_identity,
+    retained_companion_fixture, runtime_config, test_driver_with_config,
+    test_launch_authentication, test_sandbox, test_workload_identity,
 };
 use crate::workspace::tests::{docker_api, fixture_for};
 use bollard::models::Volume;
@@ -981,6 +981,116 @@ async fn start_with(
     .unwrap_err();
     server.await.unwrap();
     error
+}
+
+#[tokio::test]
+async fn retained_dedicated_start_refuses_missing_stopped_or_unverified_companions_before_replay() {
+    let mut fixture = Fixture::new();
+    fixture
+        .call(fixture.apply_replies(), &fixture.request)
+        .await
+        .0
+        .unwrap();
+    let sandbox = DriverSandbox {
+        id: fixture.p().sandbox_id.clone(),
+        name: fixture.p().name.clone(),
+        workspace: "synthetic-update".into(),
+        ..Default::default()
+    };
+    let mut companion = retained_companion_fixture(&sandbox, &fixture.config);
+    let name = format!("{}-supervisor", container_name_for_sandbox(&sandbox));
+    let descriptor = read_docker_runtime_descriptor(&fixture.p().sandbox_id, &fixture.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = ConnectedFoldersConfig {
+        allowed_roots: vec![PathBuf::from("/sandbox-test-folders")],
+        ..Default::default()
+    };
+    fixture.config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+        policy: config.policy().unwrap(),
+        host_kind: connected_folders::DockerHostKind::Native,
+        helper_image: config.helper_image().to_string(),
+    }));
+    companion.state.as_mut().unwrap().running = Some(false);
+    let stopped = serde_json::to_value(&companion).unwrap();
+    companion.state.as_mut().unwrap().running = Some(true);
+    companion.image = Some("sha256:unverified".into());
+    let inspect = format!("/containers/{name}/json");
+    for (reply, expected) in [
+        (
+            Fixture::missing(&name),
+            "requires a live dedicated supervisor",
+        ),
+        (
+            ("GET", inspect.clone(), 200, stopped),
+            "requires a live dedicated supervisor",
+        ),
+        (
+            (
+                "GET",
+                inspect,
+                200,
+                serde_json::to_value(&companion).unwrap(),
+            ),
+            "provenance changed",
+        ),
+    ] {
+        let mut replies = fixture.start_replies(true);
+        replies.push(reply);
+        let error = start_with(&fixture, replies, &descriptor.generation, &[]).await;
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn retained_dedicated_start_adopts_the_verified_live_companion() {
+    let fixture = Fixture::new();
+    fixture
+        .call(fixture.apply_replies(), &fixture.request)
+        .await
+        .0
+        .unwrap();
+    let sandbox = DriverSandbox {
+        id: fixture.p().sandbox_id.clone(),
+        name: fixture.p().name.clone(),
+        workspace: "synthetic-update".into(),
+        ..Default::default()
+    };
+    let companion = retained_companion_fixture(&sandbox, &fixture.config);
+    let name = container_name_for_sandbox(&sandbox);
+    let descriptor = read_docker_runtime_descriptor(&fixture.p().sandbox_id, &fixture.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut replies = fixture.start_replies(true);
+    replies.push((
+        "GET",
+        format!("/containers/{name}-supervisor/json"),
+        200,
+        serde_json::to_value(&companion).unwrap(),
+    ));
+    let (docker, server) = docker_api(replies).await;
+    let mut driver = test_driver_with_config(fixture.config.clone());
+    driver.docker = Arc::new(docker);
+    assert!(
+        Box::pin(driver.start_sandbox(
+            &fixture.p().sandbox_id,
+            &fixture.p().name,
+            &descriptor.generation,
+            &[],
+            None,
+        ))
+        .await
+        .unwrap()
+    );
+    assert!(matches!(
+        driver.control_processes.lock().await.get(&fixture.p().sandbox_id),
+        Some(DockerControlProcess::Dedicated { supervisor_id, .. })
+            if Some(supervisor_id) == companion.id.as_ref()
+    ));
+    server.await.unwrap();
 }
 
 #[tokio::test]

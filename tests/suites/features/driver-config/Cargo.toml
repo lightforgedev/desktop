@@ -17,7 +17,7 @@ path = "tests/mounts.rs"
 harness = false
 
 [dependencies]
-container-engine-support = { git = "https://github.com/ai-openshell/openshell" }
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell" }
+container-engine-support = { git = "https://github.com/lightforgedev/OpenShell" }
+openshell-testkit = { git = "https://github.com/lightforgedev/OpenShell" }
 serde_json = "1"
 tempfile = "3"

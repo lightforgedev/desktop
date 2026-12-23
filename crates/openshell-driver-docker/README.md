@@ -21,6 +21,58 @@ metadata, and flushes spans during graceful shutdown. When
 agent trace relay. The standalone driver takes them as `--otlp-agent-endpoint`
 and `--otlp-agent-protocol`.
 
+## Connected Folders
+
+Connected folders attach read-only host folders to a running sandbox without a
+restart. They are off by default and independent of `enable_bind_mounts`:
+
+```toml
+[openshell.drivers.docker]
+enable_connected_folders = true
+
+[openshell.drivers.docker.connected_folders]
+allowed_roots = ["/Users/dev"]
+# denied_paths = ["/Users/dev/work/secrets"]
+# helper_image = "alpine:3.22@sha256:..."   # must be digest-pinned
+```
+
+With the feature enabled, every new sandbox gets a driver-owned bind of
+`/var/lib/openshell-connected/<sandbox_id>` (inside the Docker daemon's mount
+namespace) at `<workspace>/connected`, read-only with `rslave` propagation.
+`AttachConnectedFolder` runs a short-lived privileged helper container
+(`--privileged --pid=host --network none`, fixed script, values passed as argv)
+that binds the open host directory into a private stage, remounts it read-only,
+and verifies its identity before moving it into the share. The sandbox sees
+`<workspace>/connected/<name>` immediately. Detach lazily unmounts it.
+
+Policy, enforced by the driver at attach and on every replay:
+
+- The path must be absolute and canonical, strictly under an allowed root.
+- denied: each root itself, `<root>/Library`, every top-level dot-directory
+  under a root, configured `denied_paths`, and any ancestor of a denied path
+  (case-insensitive).
+- inside the daemon, `realpath` of the source must equal the requested path,
+  so symlinked paths are refused.
+
+On Docker Desktop the daemon path is `/run/host_virtiofs/<path>`, the raw
+virtiofs file share, not the `/host_mnt` `fakeowner` layer: Landlock denies
+every open through `fakeowner`, so a sandboxed agent could not list or read a
+folder bound from it. Only Docker Desktop shared paths work, and they must be
+canonical macOS paths (`/private/tmp/...`, not `/tmp/...`; `/tmp`, `/var` and
+`/etc` are refused). The helper requires a virtiofs share for every allowed
+root at startup and for the folder at attach (otherwise `failed_precondition`,
+with no fallback to `/host_mnt`), and after binding checks the mount's device,
+root and file system type in the daemon's and the sandbox's mountinfo. A
+mismatch unmounts the folder and fails the attach. Native Linux daemons bind
+host paths as they are.
+
+The gateway persists folders in `SandboxSpec.connected_folders`. Before start
+or reconnect, the driver removes mounts absent from that list and rechecks
+the remaining mounts against policy. Sandboxes created before the feature was
+enabled return `recreate_required` on attach. Delete removes the share directory.
+If the startup self-test fails, the driver disables connected folders and
+refuses attach requests.
+
 ## Runtime Model
 
 Caller driver config is disabled by default. Existing volumes require
@@ -62,8 +114,11 @@ When restarting after the main process exits, the workload container may still
 be running to retain control access. A new session with a newer authentication
 epoch stops that container before rotating the sandbox bootstrap, TLS material,
 runtime descriptor, and supervisor credentials together. The container and its
-workspace volume are retained. Same-session gateway reconnects refresh only the
-supervisor credentials; stale session requests cannot stop the active workload.
+workspace volume are retained. A same-image gateway restart can re-adopt the
+verified live dedicated supervisor for the current generation. If the companion
+is missing, stopped, or fails verification, the driver refuses the retained start
+before folder replay. The authenticated boundary owns the freeze and termination
+deadline. Stale session requests cannot stop the active workload.
 
 ## Corporate Proxy Egress
 
@@ -76,8 +131,9 @@ configuration cannot select or override them.
 The driver validates the proxy URL and cross-field relationships at gateway
 startup. It bounded-reads proxy credentials and the PEM CA bundle before use.
 Missing, unreadable, empty, oversized, malformed, or certificate-free CA files
-fail closed. A CA bundle requires `https_proxy`, although the proxy URL may be
-`http://` when the proxy intercepts destination TLS.
+fail closed. An `http://` proxy can use the bundle for intercepted destination TLS.
+Omit `https_proxy` to use the bundle as additional trust for direct,
+inspected connections to private upstreams.
 
 For each supervisor launch, Docker copies the credential and CA contents into
 the existing supervisor-only named volume. It passes only the fixed container
@@ -88,8 +144,10 @@ support and keeps host paths out of workload container metadata.
 
 The supervisor trusts the configured CA for its TLS connection to an HTTPS
 proxy and for destination certificates re-signed by a TLS-intercepting proxy.
-It also includes the corporate root in the generated combined trust bundle
-used by workload processes.
+With no proxy URL, the driver stages the direct CA bundle together with any
+gateway-configured additional destination CAs and passes it through the
+supervisor's `--additional-ca-bundle` option. The supervisor includes these
+anchors in the generated trust bundle used by workload processes.
 
 ## Identity and Workspace
 

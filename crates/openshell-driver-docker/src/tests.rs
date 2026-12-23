@@ -16,8 +16,9 @@ use openshell_core::progress::{
     PROGRESS_STEP_STARTING_SANDBOX,
 };
 use openshell_core::proto::compute::v1::{
-    DriverResourceRequirements, DriverSandboxSpec, DriverSandboxTemplate, GpuResourceRequirements,
-    ResourceRequirements, WorkloadIdentityRequest,
+    AttachConnectedFolderRequest, DriverConnectedFolder, DriverResourceRequirements,
+    DriverSandboxSpec, DriverSandboxTemplate, GpuResourceRequirements, ResourceRequirements,
+    WorkloadIdentityRequest,
 };
 use std::fs;
 use std::io::Read as _;
@@ -234,6 +235,7 @@ pub fn test_sandbox() -> DriverSandbox {
             await_main_process_attachment: false,
             workload_identity: None,
             launch_authentication: test_launch_authentication(),
+            connected_folders: Vec::new(),
             ..Default::default()
         }),
         status: None,
@@ -368,6 +370,7 @@ pub fn runtime_config() -> DockerDriverRuntimeConfig {
         ipv6_egress: SupervisorIpv6EgressConfig::default(),
         provider_spiffe_workload_api_socket: None,
         app_armor_profile: Some(AppArmorProfile::Unconfined),
+        connected_folders: None,
         network_trust: None,
         shared_supervisor: None,
     }
@@ -412,11 +415,9 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 
     let mut without_proxy = valid.clone();
     without_proxy.upstream_proxy.https_proxy = None;
-    let error = without_proxy
+    without_proxy
         .validate_configuration(gateway_bind_address)
-        .expect_err("a CA bundle without a proxy must fail");
-    assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+        .expect("a valid CA bundle can add trust for a direct connection");
 
     let mut empty_path = valid.clone();
     empty_path.proxy_ca_bundle = Some(PathBuf::new());
@@ -443,23 +444,24 @@ fn docker_proxy_ca_bundle_validation_is_fail_closed() {
 }
 
 #[tokio::test]
-async fn docker_constructor_rejects_proxy_ca_bundle_without_proxy() {
+async fn docker_constructor_rejects_invalid_ca_bundle_without_proxy() {
     let directory = TempDir::new().expect("create CA directory");
-    let mut config = DockerComputeConfig {
+    let malformed = directory.path().join("malformed.pem");
+    fs::write(&malformed, "not a certificate").unwrap();
+    let config = DockerComputeConfig {
         socket_path: Some(directory.path().join("unused-docker.sock")),
-        proxy_ca_bundle: Some(write_test_proxy_ca_bundle(&directory)),
+        proxy_ca_bundle: Some(malformed),
         ..DockerComputeConfig::default()
     };
-    config.upstream_proxy.https_proxy = None;
 
     let Err(error) =
         DockerComputeDriver::new("127.0.0.1:17670".parse().unwrap(), "info", &config, None).await
     else {
-        panic!("constructor must reject incoherent proxy CA configuration before Docker I/O");
+        panic!("constructor must reject invalid CA configuration before Docker I/O");
     };
 
     assert!(error.to_string().contains("proxy_ca_bundle"), "{error}");
-    assert!(error.to_string().contains("https_proxy"), "{error}");
+    assert!(error.to_string().contains("no PEM certificate"), "{error}");
 }
 
 #[test]
@@ -483,6 +485,14 @@ fn docker_proxy_ca_bundle_uses_fixed_supervisor_path() {
         "gateway-host paths must not appear in supervisor argv: {args:?}"
     );
 
+    assert_eq!(
+        docker_upstream_proxy_cli_args(&UpstreamProxyConfig::default(), true),
+        [
+            "--additional-ca-bundle".to_string(),
+            SUPERVISOR_PROXY_CA_BUNDLE_MOUNT_PATH.to_string(),
+        ]
+    );
+
     let args = docker_upstream_proxy_cli_args(&proxy, false);
     assert!(!args.iter().any(|arg| arg == "--upstream-proxy-ca-bundle"));
 }
@@ -494,7 +504,8 @@ fn docker_proxy_ca_bundle_is_staged_in_supervisor_archive() {
     let expected = fs::read_to_string(&ca_bundle).unwrap();
     let mut builder = tar::Builder::new(Vec::new());
 
-    append_docker_proxy_ca_bundle(&mut builder, Some(&ca_bundle)).expect("append proxy CA bundle");
+    append_docker_proxy_ca_bundle(&mut builder, Some(&ca_bundle), None)
+        .expect("append proxy CA bundle");
     let archive = builder.into_inner().expect("finish proxy CA archive");
     let mut archive = tar::Archive::new(archive.as_slice());
     let mut entries = archive.entries().unwrap();
@@ -511,6 +522,46 @@ fn docker_proxy_ca_bundle_is_staged_in_supervisor_archive() {
     entry.read_to_string(&mut actual).unwrap();
     assert_eq!(actual, expected);
     assert!(entries.next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_direct_ca_archive_includes_verified_gateway_anchors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().unwrap();
+    let ca = write_test_proxy_ca_bundle(&directory);
+    let gateway_dir = TempDir::new().unwrap();
+    let gateway_ca = write_test_proxy_ca_bundle(&gateway_dir);
+    let mut expected = fs::read(&ca).unwrap();
+    if !expected.ends_with(b"\n") {
+        expected.push(b'\n');
+    }
+    let gateway_pem = fs::read(&gateway_ca).unwrap();
+    expected.extend_from_slice(&gateway_pem);
+    fs::set_permissions(&gateway_ca, fs::Permissions::from_mode(0o444)).unwrap();
+    let gateway_bundle =
+        NetworkSupervisorTrustBundle::new(gateway_pem, 1, "sha256:test", gateway_ca.clone());
+    let mut builder = tar::Builder::new(Vec::new());
+    append_docker_proxy_ca_bundle(&mut builder, Some(&ca), Some(&gateway_bundle)).unwrap();
+    let contents = builder.into_inner().unwrap();
+    let mut archive = tar::Archive::new(contents.as_slice());
+    let mut actual = Vec::new();
+    archive
+        .entries()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut actual)
+        .unwrap();
+    assert_eq!(actual, expected);
+
+    fs::set_permissions(&gateway_ca, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let error = append_docker_proxy_ca_bundle(&mut builder, Some(&ca), Some(&gateway_bundle))
+        .expect_err("gateway CA artifact changes must fail closed");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }
 
 #[test]
@@ -1228,6 +1279,158 @@ nat64_prefixes = ["2001:db8:64::/96"]
     let invalid: DockerComputeConfig =
         toml::from_str(r#"nat64_prefixes = ["2001:db8::/80"]"#).unwrap();
     assert!(invalid.validate_configuration(bind).is_err());
+}
+
+fn connected_folders_runtime_config() -> DockerDriverRuntimeConfig {
+    let mut config = runtime_config();
+    config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+        policy: ConnectedFoldersConfig {
+            allowed_roots: vec![PathBuf::from("/Users/dev")],
+            ..Default::default()
+        }
+        .policy()
+        .unwrap(),
+        host_kind: connected_folders::DockerHostKind::DockerDesktop,
+        helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+    }));
+    config
+}
+
+#[test]
+fn container_create_body_adds_connected_folder_share_only_when_enabled() {
+    let body = build_container_create_body(&test_sandbox(), &runtime_config()).unwrap();
+    let mounts = body.host_config.unwrap().mounts.unwrap();
+    assert!(
+        mounts
+            .iter()
+            .all(|mount| mount.target.as_deref() != Some("/sandbox/connected"))
+    );
+    assert!(
+        !body
+            .labels
+            .unwrap()
+            .contains_key(connected_folders::LABEL_CONNECTED_FOLDERS)
+    );
+
+    let body =
+        build_container_create_body(&test_sandbox(), &connected_folders_runtime_config()).unwrap();
+    let labels = body.labels.clone().unwrap();
+    assert_eq!(
+        labels
+            .get(connected_folders::LABEL_CONNECTED_FOLDERS)
+            .map(String::as_str),
+        Some(connected_folders::LABEL_CONNECTED_FOLDERS_VALUE)
+    );
+    let host_config = body.host_config.unwrap();
+    let share = host_config
+        .mounts
+        .unwrap()
+        .into_iter()
+        .find(|mount| mount.target.as_deref() == Some("/sandbox/connected"))
+        .expect("connected folder share mount");
+    assert_eq!(
+        share.source.as_deref(),
+        Some("/var/lib/openshell-connected/sbx-123")
+    );
+    assert_eq!(share.typ, Some(MountTypeEnum::BIND));
+    assert_eq!(share.read_only, Some(true));
+    assert_eq!(
+        share.bind_options.and_then(|options| options.propagation),
+        Some(bollard::models::MountBindOptionsPropagationEnum::RSLAVE)
+    );
+    // Driver-owned: never a legacy `-v` bind, so no host-exists check applies.
+    assert!(
+        host_config
+            .binds
+            .unwrap_or_default()
+            .iter()
+            .all(|bind| !bind.contains("openshell-connected"))
+    );
+}
+
+#[test]
+fn docker_config_parses_connected_folders_and_requires_roots() {
+    let config = launch::settings_from_table(
+        r#"
+enable_connected_folders = true
+
+[connected_folders]
+allowed_roots = ["/Users/dev"]
+denied_paths = ["/Users/dev/work/secrets"]
+"#,
+    )
+    .expect("connected folder config parses");
+    assert!(config.enable_connected_folders);
+    assert!(!config.enable_bind_mounts);
+    assert_eq!(
+        config.connected_folders.allowed_roots,
+        vec![PathBuf::from("/Users/dev")]
+    );
+    config
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .expect("valid connected folder config");
+
+    let error = launch::settings_from_table("enable_connected_folders = true").unwrap_err();
+    assert!(error.contains("allowed_roots"), "{error}");
+
+    // Disabled by default; an unset policy is fine while disabled.
+    let default_config = DockerComputeConfig::default();
+    assert!(!default_config.enable_connected_folders);
+    default_config
+        .validate_configuration("127.0.0.1:17670".parse().unwrap())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn connected_folder_rpcs_fail_closed_when_disabled() {
+    let driver = test_driver_with_config(runtime_config());
+    let error = ComputeDriver::attach_connected_folder(
+        &driver,
+        Request::new(AttachConnectedFolderRequest {
+            sandbox_id: "sbx-123".into(),
+            name: "demo".into(),
+            folder: Some(DriverConnectedFolder {
+                name: "docs".into(),
+                host_path: "/Users/dev/docs".into(),
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("not enabled"));
+}
+
+#[tokio::test]
+async fn connected_folder_attach_enforces_policy_before_docker() {
+    let driver = test_driver_with_config(connected_folders_runtime_config());
+    for (name, path, code) in [
+        ("docs", "/Users/dev/.ssh", tonic::Code::PermissionDenied),
+        (
+            "docs",
+            "/Users/dev/Library/Keychains",
+            tonic::Code::PermissionDenied,
+        ),
+        ("docs", "/Users/dev", tonic::Code::PermissionDenied),
+        ("docs", "/etc", tonic::Code::PermissionDenied),
+        ("docs", "/Users/dev/../etc", tonic::Code::InvalidArgument),
+        ("Docs", "/Users/dev/docs", tonic::Code::InvalidArgument),
+    ] {
+        let error = ComputeDriver::attach_connected_folder(
+            &driver,
+            Request::new(AttachConnectedFolderRequest {
+                sandbox_id: "sbx-123".into(),
+                name: "demo".into(),
+                folder: Some(DriverConnectedFolder {
+                    name: name.into(),
+                    host_path: path.into(),
+                }),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code, "{name} {path}: {}", error.message());
+    }
 }
 
 #[test]
@@ -4718,4 +4921,333 @@ async fn verify_shared_control_dir_access_requires_matching_probe_contents() {
         .await,
         "mismatched probe contents must trigger dedicated fallback"
     );
+}
+
+#[test]
+fn startup_reconcile_retains_running_supervisor_for_running_sandbox_and_reaps_orphans() {
+    let make_container =
+        |role: &str, sandbox_id: Option<&str>, state: ContainerSummaryStateEnum| {
+            let mut labels = HashMap::from([
+                (
+                    LABEL_MANAGED_BY.to_string(),
+                    LABEL_MANAGED_BY_VALUE.to_string(),
+                ),
+                (LABEL_ISOLATION_ROLE.to_string(), role.to_string()),
+            ]);
+            if let Some(id) = sandbox_id {
+                labels.insert(LABEL_SANDBOX_ID.to_string(), id.to_string());
+            }
+            ContainerSummary {
+                id: Some(format!("ctr-{role}-{}", sandbox_id.unwrap_or("none"))),
+                labels: Some(labels),
+                state: Some(state),
+                ..Default::default()
+            }
+        };
+
+    let running_sandboxes = HashSet::from(["sb-live".to_string()]);
+
+    // Running supervisor paired with a running sandbox is retained until
+    // spawn_docker_control_process replaces it on per-sandbox handover.
+    assert!(!startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Orphaned supervisor (paired sandbox stopped or missing) must be reaped.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-stopped"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Supervisor missing sandbox ID label fails closed and is reaped.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            None,
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Stopped/exited supervisor must be reaped even when sandbox is running.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::EXITED,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Ephemeral one-shot helpers are always reaped on startup.
+    for role in [LABEL_ISOLATION_ROLE_STAGING, LABEL_ISOLATION_ROLE_IDENTITY] {
+        assert!(
+            startup_reconcile_should_remove_auxiliary(
+                &make_container(role, Some("sb-live"), ContainerSummaryStateEnum::RUNNING),
+                &running_sandboxes,
+            ),
+            "helper role {role} must always be reaped at startup"
+        );
+    }
+
+    // Workload sandbox containers are never removed by the auxiliary sweep.
+    assert!(!startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SANDBOX,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+}
+
+pub fn retained_companion_fixture(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> bollard::models::ContainerInspectResponse {
+    let (_, endpoint) = docker_supervisor_networking(config).unwrap();
+    bollard::models::ContainerInspectResponse {
+        id: Some("retained-companion".into()),
+        state: Some(ContainerState {
+            running: Some(true),
+            ..Default::default()
+        }),
+        image: Some(config.supervisor_image_id.clone()),
+        config: Some(bollard::models::ContainerConfig {
+            labels: Some(docker_auxiliary_container_labels(
+                sandbox,
+                config,
+                LABEL_ISOLATION_ROLE_SUPERVISOR,
+            )),
+            env: Some(vec![format!(
+                "{}={endpoint}",
+                openshell_core::sandbox_env::ENDPOINT
+            )]),
+            ..Default::default()
+        }),
+        mounts: Some(vec![
+            bollard::models::MountPoint {
+                typ: Some(bollard::models::MountPointTypeEnum::VOLUME),
+                name: Some(docker_channel_volume_name(sandbox, config)),
+                destination: Some(BOUNDARY_MOUNT_PATH.to_string()),
+                rw: Some(false),
+                ..Default::default()
+            },
+            bollard::models::MountPoint {
+                typ: Some(bollard::models::MountPointTypeEnum::VOLUME),
+                name: Some(docker_supervisor_volume_name(sandbox, config)),
+                destination: Some(SUPERVISOR_STATE_MOUNT_PATH.to_string()),
+                rw: Some(false),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn dedicated_supervisor_adoption_requires_the_existing_sandbox_binding() {
+    let sandbox = test_sandbox();
+    let config = runtime_config();
+    let mut companion = retained_companion_fixture(&sandbox, &config);
+    validate_retained_docker_supervisor(&companion, &sandbox, &config).unwrap();
+    companion.mounts.as_mut().unwrap()[0].name = Some("foreign-workload-channel".to_string());
+    let error = validate_retained_docker_supervisor(&companion, &sandbox, &config).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn dropping_dedicated_supervisor_monitor_keeps_the_process_running() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let docker = Docker::connect_with_http(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        2,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .unwrap();
+    let (events, _) = broadcast::channel(1);
+    let context = DockerRuntimeFailureContext {
+        docker: Arc::new(docker),
+        events,
+        failures: Arc::new(Mutex::new(HashMap::new())),
+        sandbox: test_sandbox(),
+        sandbox_namespace: "test".into(),
+        container_id: "workload".into(),
+        stop_timeout_secs: 1,
+    };
+    let DockerControlProcess::Dedicated { shutdown, task, .. } =
+        monitor_docker_supervisor("companion".into(), context)
+    else {
+        panic!("expected a dedicated supervisor monitor");
+    };
+    drop(shutdown);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("monitor should detach without contacting Docker")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+/// Regression: a folder that fails policy on replay must be unmounted, not
+/// left visible from before a stop/start or gateway restart.
+#[tokio::test]
+#[ignore = "requires a local Docker daemon with privileged containers"]
+async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
+    fn docker_cli(args: &[&str]) -> (bool, String) {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.0])
+                .output();
+        }
+    }
+
+    let socket = detect_socket().expect("local Docker socket");
+    let docker =
+        Docker::connect_with_socket(socket.to_str().unwrap(), 120, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+    let info = docker.info().await.unwrap();
+    let host_kind = connected_folders::DockerHostKind::detect(
+        info.operating_system.as_deref(),
+        info.os_type.as_deref(),
+    )
+    .expect("supported Docker platform");
+
+    let suffix: u32 = rand::random();
+    let sandbox_id = format!("cf-it-{suffix:08x}");
+    let namespace = format!("openshell-cf-it-{suffix:08x}");
+    let container = format!("openshell-cf-it-{suffix:08x}");
+    let _cleanup = Cleanup(container.clone());
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host_dir = root.join("docs");
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
+    let folder = DriverConnectedFolder {
+        name: "docs".into(),
+        host_path: host_dir.to_str().unwrap().into(),
+    };
+
+    let driver_with = |denied: Vec<PathBuf>| {
+        let mut config = runtime_config();
+        config.sandbox_namespace.clone_from(&namespace);
+        config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+            policy: ConnectedFoldersConfig {
+                allowed_roots: vec![root.clone()],
+                denied_paths: denied,
+                helper_image: None,
+            }
+            .policy()
+            .unwrap(),
+            host_kind,
+            helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+        }));
+        let mut driver = test_driver_with_config(config);
+        driver.docker = Arc::new(docker.clone());
+        driver
+    };
+    let permissive = driver_with(Vec::new());
+    permissive
+        .ensure_connected_share(&sandbox_id)
+        .await
+        .unwrap();
+
+    let mount = format!(
+        "type=bind,source={},target=/sandbox/connected,readonly,bind-propagation=rslave",
+        connected_folders::share_dir(&sandbox_id)
+    );
+    let (ok, out) = docker_cli(&[
+        "run",
+        "-d",
+        "--name",
+        &container,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--user",
+        "1000:1000",
+        "--label",
+        &format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAMESPACE}={namespace}"),
+        "--label",
+        &format!("{LABEL_ISOLATION_ROLE}={LABEL_ISOLATION_ROLE_SANDBOX}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_ID}={sandbox_id}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAME}={sandbox_id}"),
+        "--label",
+        &format!(
+            "{}={}",
+            connected_folders::LABEL_CONNECTED_FOLDERS,
+            connected_folders::LABEL_CONNECTED_FOLDERS_VALUE
+        ),
+        "--label",
+        &format!(
+            "{}=/sandbox/connected",
+            connected_folders::LABEL_CONNECTED_TARGET
+        ),
+        "--mount",
+        &mount,
+        "alpine:3.22",
+        "sleep",
+        "600",
+    ]);
+    assert!(ok, "{out}");
+
+    assert!(
+        permissive
+            .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+            .await
+            .expect("attach")
+    );
+    let (ok, out) = docker_cli(&[
+        "exec",
+        &container,
+        "cat",
+        "/sandbox/connected/docs/probe.txt",
+    ]);
+    assert!(ok && out.contains("v1"), "{out}");
+
+    // Operator tightens policy; replay must refuse and unmount.
+    let strict = driver_with(vec![host_dir.clone()]);
+    strict
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await
+        .unwrap();
+    let (ok, out) = docker_cli(&["exec", &container, "test", "-e", "/sandbox/connected/docs"]);
+    assert!(!ok, "denied folder must be gone after replay: {out}");
+
+    let (ok, out) = docker_cli(&["rm", "-f", &container]);
+    assert!(ok, "{out}");
+    strict.remove_connected_share(&sandbox_id).await;
 }

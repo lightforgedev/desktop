@@ -187,6 +187,29 @@ mod tests {
 
     #[tonic::async_trait]
     impl ComputeDriver for StubComputeDriver {
+        async fn attach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::AttachConnectedFolderRequest>,
+        ) -> Result<
+            Response<openshell_core::proto::compute::v1::AttachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "test stub does not support connected folders",
+            ))
+        }
+
+        async fn detach_connected_folder(
+            &self,
+            _request: Request<openshell_core::proto::compute::v1::DetachConnectedFolderRequest>,
+        ) -> Result<
+            Response<openshell_core::proto::compute::v1::DetachConnectedFolderResponse>,
+            Status,
+        > {
+            Err(Status::unimplemented(
+                "test stub does not support connected folders",
+            ))
+        }
         type WatchSandboxesStream = tokio_stream::Empty<Result<WatchSandboxesEvent, Status>>;
 
         async fn authenticate_sandbox(
