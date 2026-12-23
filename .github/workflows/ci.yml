@@ -5,7 +5,7 @@ name: Checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, lightforge-main]
   workflow_dispatch:
 
 permissions:
