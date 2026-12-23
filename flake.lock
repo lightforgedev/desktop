@@ -155,10 +155,10 @@
       },
       "locked": {
         "lastModified": 1798033635,
-        "narHash": "sha256-TmQp2N4ftedmI1XYeFI1wHMGywMKi/lJdPnS9lhMgns=",
+        "narHash": "sha256-z9J8A5e1F6pZ98NgBV5ONJqfSoPVA10RlJ4JV/q+MqM=",
         "owner": "lightforgedev",
         "repo": "OpenShell",
-        "rev": "73b700fcfdaa6a8c9cda69f75e03596c9d4d4b9a",
+        "rev": "f5ca1466c84289f864b01b6c9f71f45cebe6a7e3",
         "type": "github"
       },
       "original": {
