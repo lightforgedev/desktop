@@ -21,6 +21,58 @@ metadata, and flushes spans during graceful shutdown. When
 agent trace relay. The standalone driver takes them as `--otlp-agent-endpoint`
 and `--otlp-agent-protocol`.
 
+## Connected Folders
+
+Connected folders attach read-only host folders to a running sandbox without a
+restart. They are off by default and independent of `enable_bind_mounts`:
+
+```toml
+[openshell.drivers.docker]
+enable_connected_folders = true
+
+[openshell.drivers.docker.connected_folders]
+allowed_roots = ["/Users/dev"]
+# denied_paths = ["/Users/dev/work/secrets"]
+# helper_image = "alpine:3.22@sha256:..."   # must be digest-pinned
+```
+
+With the feature enabled, every new sandbox gets a driver-owned bind of
+`/var/lib/openshell-connected/<sandbox_id>` (inside the Docker daemon's mount
+namespace) at `<workspace>/connected`, read-only with `rslave` propagation.
+`AttachConnectedFolder` runs a short-lived privileged helper container
+(`--privileged --pid=host --network none`, fixed script, values passed as argv)
+that binds the open host directory into a private stage, remounts it read-only,
+and verifies its identity before moving it into the share. The sandbox sees
+`<workspace>/connected/<name>` immediately. Detach lazily unmounts it.
+
+Policy, enforced by the driver at attach and on every replay:
+
+- The path must be absolute and canonical, strictly under an allowed root.
+- denied: each root itself, `<root>/Library`, every top-level dot-directory
+  under a root, configured `denied_paths`, and any ancestor of a denied path
+  (case-insensitive).
+- inside the daemon, `realpath` of the source must equal the requested path,
+  so symlinked paths are refused.
+
+On Docker Desktop the daemon path is `/run/host_virtiofs/<path>`, the raw
+virtiofs file share, not the `/host_mnt` `fakeowner` layer: Landlock denies
+every open through `fakeowner`, so a sandboxed agent could not list or read a
+folder bound from it. Only Docker Desktop shared paths work, and they must be
+canonical macOS paths (`/private/tmp/...`, not `/tmp/...`; `/tmp`, `/var` and
+`/etc` are refused). The helper requires a virtiofs share for every allowed
+root at startup and for the folder at attach (otherwise `failed_precondition`,
+with no fallback to `/host_mnt`), and after binding checks the mount's device,
+root and file system type in the daemon's and the sandbox's mountinfo. A
+mismatch unmounts the folder and fails the attach. Native Linux daemons bind
+host paths as they are.
+
+The gateway persists folders in `SandboxSpec.connected_folders`. Before start
+or reconnect, the driver removes mounts absent from that list and rechecks
+the remaining mounts against policy. Sandboxes created before the feature was
+enabled return `recreate_required` on attach. Delete removes the share directory.
+If the startup self-test fails, the driver disables connected folders and
+refuses attach requests.
+
 ## Runtime Model
 
 Caller driver config is disabled by default. Existing volumes require
