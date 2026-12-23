@@ -2364,6 +2364,13 @@ impl DockerComputeDriver {
         // Its runtime channel/key resources are not orphans during that gap.
         sandbox_ids.extend(image_update::pending_ids(&self.config)?);
 
+        let running_sandbox_ids = sandboxes
+            .iter()
+            .filter(|container| container.state == Some(ContainerSummaryStateEnum::RUNNING))
+            .filter_map(|container| container.labels.as_ref()?.get(LABEL_SANDBOX_ID))
+            .cloned()
+            .collect::<HashSet<_>>();
+
         let filters = managed_resource_label_filters(&self.config.sandbox_namespace, []);
         let auxiliary = self
             .docker
@@ -2376,19 +2383,7 @@ impl DockerComputeDriver {
             .await
             .map_err(|error| internal_status("list Docker startup resources", error))?;
         for container in auxiliary {
-            let role = container
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(LABEL_ISOLATION_ROLE))
-                .map(String::as_str);
-            if !matches!(
-                role,
-                Some(
-                    LABEL_ISOLATION_ROLE_SUPERVISOR
-                        | LABEL_ISOLATION_ROLE_STAGING
-                        | LABEL_ISOLATION_ROLE_IDENTITY
-                )
-            ) {
+            if !startup_reconcile_should_remove_auxiliary(&container, &running_sandbox_ids) {
                 continue;
             }
             let Some(target) = summary_container_target(&container) else {
@@ -5693,6 +5688,26 @@ async fn docker_workload_image_environment(
         ));
     }
     Ok(environment)
+}
+
+// Keep a live dedicated supervisor until the per-sandbox reconnect replaces it.
+fn startup_reconcile_should_remove_auxiliary(
+    container: &ContainerSummary,
+    running_sandbox_ids: &HashSet<String>,
+) -> bool {
+    let Some(labels) = container.labels.as_ref() else {
+        return false;
+    };
+    match labels.get(LABEL_ISOLATION_ROLE).map(String::as_str) {
+        Some(LABEL_ISOLATION_ROLE_STAGING | LABEL_ISOLATION_ROLE_IDENTITY) => true,
+        Some(LABEL_ISOLATION_ROLE_SUPERVISOR) => {
+            container.state != Some(ContainerSummaryStateEnum::RUNNING)
+                || !labels
+                    .get(LABEL_SANDBOX_ID)
+                    .is_some_and(|id| running_sandbox_ids.contains(id))
+        }
+        _ => false,
+    }
 }
 
 async fn spawn_docker_control_process(

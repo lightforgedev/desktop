@@ -4719,3 +4719,90 @@ async fn verify_shared_control_dir_access_requires_matching_probe_contents() {
         "mismatched probe contents must trigger dedicated fallback"
     );
 }
+
+#[test]
+fn startup_reconcile_retains_running_supervisor_for_running_sandbox_and_reaps_orphans() {
+    let make_container =
+        |role: &str, sandbox_id: Option<&str>, state: ContainerSummaryStateEnum| {
+            let mut labels = HashMap::from([
+                (
+                    LABEL_MANAGED_BY.to_string(),
+                    LABEL_MANAGED_BY_VALUE.to_string(),
+                ),
+                (LABEL_ISOLATION_ROLE.to_string(), role.to_string()),
+            ]);
+            if let Some(id) = sandbox_id {
+                labels.insert(LABEL_SANDBOX_ID.to_string(), id.to_string());
+            }
+            ContainerSummary {
+                id: Some(format!("ctr-{role}-{}", sandbox_id.unwrap_or("none"))),
+                labels: Some(labels),
+                state: Some(state),
+                ..Default::default()
+            }
+        };
+
+    let running_sandboxes = HashSet::from(["sb-live".to_string()]);
+
+    // Running supervisor paired with a running sandbox is retained until
+    // spawn_docker_control_process replaces it on per-sandbox handover.
+    assert!(!startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Orphaned supervisor (paired sandbox stopped or missing) must be reaped.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-stopped"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Supervisor missing sandbox ID label fails closed and is reaped.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            None,
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Stopped/exited supervisor must be reaped even when sandbox is running.
+    assert!(startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SUPERVISOR,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::EXITED,
+        ),
+        &running_sandboxes,
+    ));
+
+    // Ephemeral one-shot helpers are always reaped on startup.
+    for role in [LABEL_ISOLATION_ROLE_STAGING, LABEL_ISOLATION_ROLE_IDENTITY] {
+        assert!(
+            startup_reconcile_should_remove_auxiliary(
+                &make_container(role, Some("sb-live"), ContainerSummaryStateEnum::RUNNING),
+                &running_sandboxes,
+            ),
+            "helper role {role} must always be reaped at startup"
+        );
+    }
+
+    // Workload sandbox containers are never removed by the auxiliary sweep.
+    assert!(!startup_reconcile_should_remove_auxiliary(
+        &make_container(
+            LABEL_ISOLATION_ROLE_SANDBOX,
+            Some("sb-live"),
+            ContainerSummaryStateEnum::RUNNING,
+        ),
+        &running_sandboxes,
+    ));
+}
