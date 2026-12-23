@@ -9,7 +9,13 @@
     let
       inherit (pkgs) lib;
       inherit (inputs.openshell) rev;
-      repo = "git+https://github.com/ai-openshell/openshell";
+      lock = builtins.fromJSON (builtins.readFile ../../flake.lock);
+      pinned = lock.nodes.${lock.nodes.${lock.root}.inputs.openshell}.locked;
+      repo = "git+https://github.com/${pinned.owner}/${pinned.repo}";
+      openshellRepos = [
+        "git+https://github.com/ai-openshell/openshell"
+        "git+https://github.com/lightforgedev/OpenShell"
+      ];
       lockfiles = lib.fileset.toList (lib.fileset.fileFilter (file: file.name == "Cargo.lock") ../..);
 
       hasWrongPin =
@@ -18,7 +24,8 @@
           source = pkg.source or "";
           url = builtins.head (builtins.split "[?#]" source);
         in
-        (url == repo || url == "${repo}.git") && source != "${url}#${rev}";
+        builtins.any (candidate: url == candidate || url == "${candidate}.git") openshellRepos
+        && !(source == "${repo}#${rev}" || source == "${repo}.git#${rev}");
 
       staleLockfiles = builtins.filter (
         path: builtins.any hasWrongPin (builtins.fromTOML (builtins.readFile path)).package

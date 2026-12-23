@@ -2,14 +2,15 @@
 
 name: Pull OpenShell test inputs
 description: >-
-  Pull OpenShell's published test-inputs bundle (ghcr.io/ai-openshell/openshell/test-inputs:<sha>)
-  with ORAS and verify its SHA256SUMS. Nothing from OpenShell is built here. The bundle is a
-  package of ai-openshell/openshell: the token needs read:packages, or the package must grant this
-  repository access.
+  Pull the pinned OpenShell repository's test-inputs bundle with ORAS
+  and verify its SHA256SUMS.
 
 inputs:
+  source-repository:
+    description: GitHub repository that publishes the test-inputs bundle
+    required: true
   test-inputs:
-    description: ai-openshell/openshell commit whose published bundle to pull
+    description: Exact OpenShell commit whose published bundle to pull
     required: true
   token:
     description: Token that can read the package
@@ -28,11 +29,12 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        SOURCE_REPOSITORY: ${{ inputs.source-repository }}
         TEST_INPUTS: ${{ inputs.test-inputs }}
         BUNDLE: ${{ inputs.directory }}
       run: |
         set -euo pipefail
-        ref="ghcr.io/ai-openshell/openshell/test-inputs:${TEST_INPUTS}"
+        ref="ghcr.io/${SOURCE_REPOSITORY,,}/test-inputs:${TEST_INPUTS}"
         # The login lives in a registry config of its own, removed when this step exits, so the
         # token is never in the runner's default Docker or ORAS configuration where later steps
         # (which run downloaded artifacts) could read it.

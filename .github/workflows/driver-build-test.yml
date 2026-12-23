@@ -76,13 +76,20 @@ jobs:
             echo "Invalid OpenShell revision in flake.lock" >&2
             exit 1
           fi
+          repository=$(jq -er '.nodes[.nodes[.root].inputs.openshell].locked | [.owner, .repo] | join("/")' flake.lock)
+          if [[ ! $repository =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Invalid OpenShell repository in flake.lock" >&2
+            exit 1
+          fi
           echo "rev=${pinned}" >> "$GITHUB_OUTPUT"
+          echo "repository=${repository}" >> "$GITHUB_OUTPUT"
 
-      # The bundle is a package of ai-openshell/openshell; a token that can read it is needed
+      # The bundle is a package of the pinned repository and needs read access.
       # (OPENSHELL_ARTIFACTS_TOKEN needs read:packages, or the package grants this repository access).
       - name: Download OpenShell's test inputs
         uses: ./.github/actions/pull-test-inputs
         with:
+          source-repository: ${{ steps.pin.outputs.repository }}
           test-inputs: ${{ steps.pin.outputs.rev }}
           token: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN || github.token }}
           directory: ${{ runner.temp }}/openshell-test-inputs
