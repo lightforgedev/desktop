@@ -929,6 +929,10 @@ enum DockerDriverMountConfig {
         target: String,
         #[serde(default = "default_true")]
         read_only: bool,
+        /// Docker `VolumeOptions.NoCopy`: do not populate an empty volume
+        /// from the image content at `target`.
+        #[serde(default)]
+        no_copy: bool,
         #[serde(default)]
         subpath: Option<String>,
     },
@@ -4784,14 +4788,16 @@ fn docker_mount_from_config(config: &DockerDriverMountConfig) -> Result<Option<M
             source,
             target,
             read_only,
+            no_copy,
             subpath,
         } => Ok(Some(Mount {
             typ: Some(MountTypeEnum::VOLUME),
             source: Some(source.clone()),
             target: Some(target.clone()),
             read_only: Some(*read_only),
-            volume_options: subpath.as_ref().map(|subpath| MountVolumeOptions {
-                subpath: Some(subpath.clone()),
+            volume_options: (*no_copy || subpath.is_some()).then(|| MountVolumeOptions {
+                no_copy: (*no_copy).then_some(true),
+                subpath: subpath.clone(),
                 ..Default::default()
             }),
             ..Default::default()

@@ -2031,6 +2031,7 @@ fn build_container_create_body_includes_driver_config_mounts() {
                 "source": "work-nfs",
                 "target": "/sandbox/work",
                 "read_only": true,
+                "no_copy": true,
                 "subpath": "project-a"
             },
             {
@@ -2055,6 +2056,13 @@ fn build_container_create_body_includes_driver_config_mounts() {
     assert_eq!(mounts[0].source.as_deref(), Some("work-nfs"));
     assert_eq!(mounts[0].target.as_deref(), Some("/sandbox/work"));
     assert_eq!(mounts[0].read_only, Some(true));
+    assert_eq!(
+        mounts[0]
+            .volume_options
+            .as_ref()
+            .and_then(|options| options.no_copy),
+        Some(true)
+    );
     assert_eq!(
         mounts[0]
             .volume_options
@@ -2102,6 +2110,98 @@ fn driver_config_defaults_volume_mounts_to_read_only() {
         .expect("driver config mounts should be set");
 
     assert_eq!(mounts[0].read_only, Some(true));
+    assert_eq!(mounts[0].volume_options, None);
+}
+
+fn volume_mount_with_driver_config(volume: serde_json::Value) -> Mount {
+    let mut sandbox = test_sandbox();
+    sandbox
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .driver_config = Some(json_struct(serde_json::json!({ "mounts": [volume] })));
+    DockerComputeDriver::validate_sandbox(&sandbox, &runtime_config())
+        .expect("volume driver config should validate");
+    let body = build_container_create_body(&sandbox, &runtime_config()).unwrap();
+    body.host_config
+        .unwrap()
+        .mounts
+        .expect("driver config mounts should be set")
+        .remove(0)
+}
+
+#[test]
+fn driver_config_volume_no_copy_true_sets_docker_no_copy() {
+    let mount = volume_mount_with_driver_config(serde_json::json!({
+        "type": "volume",
+        "source": "work-nfs",
+        "target": "/sandbox/work",
+        "read_only": false,
+        "no_copy": true
+    }));
+
+    assert_eq!(mount.typ, Some(MountTypeEnum::VOLUME));
+    assert_eq!(mount.read_only, Some(false));
+    let options = mount.volume_options.expect("no_copy needs volume options");
+    assert_eq!(options.no_copy, Some(true));
+    assert_eq!(options.subpath, None);
+}
+
+#[test]
+fn driver_config_volume_no_copy_false_leaves_docker_default() {
+    let mount = volume_mount_with_driver_config(serde_json::json!({
+        "type": "volume",
+        "source": "work-nfs",
+        "target": "/sandbox/work",
+        "no_copy": false
+    }));
+
+    assert_eq!(mount.volume_options, None);
+}
+
+#[test]
+fn driver_config_volume_no_copy_false_with_subpath_omits_no_copy() {
+    let mount = volume_mount_with_driver_config(serde_json::json!({
+        "type": "volume",
+        "source": "work-nfs",
+        "target": "/sandbox/work",
+        "no_copy": false,
+        "subpath": "project-a"
+    }));
+
+    let options = mount.volume_options.expect("subpath needs volume options");
+    assert_eq!(options.no_copy, None);
+    assert_eq!(options.subpath.as_deref(), Some("project-a"));
+}
+
+#[test]
+fn driver_config_volume_rejects_unknown_fields() {
+    let mut sandbox = test_sandbox();
+    sandbox
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .driver_config = Some(json_struct(serde_json::json!({
+        "mounts": [{
+            "type": "volume",
+            "source": "work-nfs",
+            "target": "/sandbox/work",
+            "no_copy": true,
+            "nocopy": true
+        }]
+    })));
+
+    let error = DockerComputeDriver::validate_sandbox(&sandbox, &runtime_config())
+        .expect_err("unknown volume mount fields must be refused");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("unknown field"), "{error}");
+    assert!(error.message().contains("nocopy"), "{error}");
 }
 
 #[test]
