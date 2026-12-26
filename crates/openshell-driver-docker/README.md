@@ -57,6 +57,14 @@ never restores it: replay (start, recreate, gateway restart) always attaches
 read-only, whatever the request carried. Host path policy, the no-symlink rule
 and the bind-source validation are the same in both modes.
 
+A busy folder (a process in the sandbox still holds a writable fd or working
+directory under it) makes the non-lazy unmount fail, so the driver stops the
+workload and retries; the attach then reports `live = false`. When replay at
+the start of an already running (retained) sandbox does this, the start
+restarts the workload through the normal stopped-start path. If that restart
+fails, the start fails with `workload_stopped_for_connected_folder`; it never
+reports a start with no workload behind it.
+
 Policy, enforced by the driver at attach and on every replay:
 
 - The path must be absolute and canonical, strictly under an allowed root.
