@@ -364,6 +364,7 @@ pub fn runtime_config() -> DockerDriverRuntimeConfig {
         },
         sandbox_pids_limit: openshell_core::config::default_sandbox_pids_limit(),
         enable_bind_mounts: false,
+        trusted_agent_data: None,
         workspace_storage: workspace::Storage::WritableLayer,
         upstream_proxy: UpstreamProxyConfig::default(),
         proxy_ca_bundle: None,
@@ -5350,4 +5351,224 @@ async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
     let (ok, out) = docker_cli(&["rm", "-f", &container]);
     assert!(ok, "{out}");
     strict.remove_connected_share(&sandbox_id).await;
+}
+
+// ---- AEGIS Connect agent-data admission (Connect design §5.2) ----
+
+mod trusted_agent_data_admission {
+    use super::*;
+    use crate::trusted_agent_data::{AGENT_HOME_VOLUME_PREFIX, TrustedAgentDataConfig};
+    use tokio::io::AsyncReadExt as _;
+
+    const ROOT: &str = "/run/host_virtiofs/Users/dev/.aegis/agent-homes";
+    const TARGET: &str = "/sandbox/.aegis/agent-data";
+    const DEVICE: &str = "/run/host_virtiofs/Users/dev/.aegis/agent-homes/0123456789abcdef/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/d-fedcba9876543210";
+
+    fn home_name() -> String {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(
+                b"0123456789abcdef:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222"
+            )
+        );
+        format!("{AGENT_HOME_VOLUME_PREFIX}{}", &digest[..24])
+    }
+
+    fn home_volume() -> bollard::models::Volume {
+        let mut volume = inspected_volume(
+            "local",
+            HashMap::from([
+                ("type".to_string(), "none".to_string()),
+                ("o".to_string(), "bind".to_string()),
+                ("device".to_string(), DEVICE.to_string()),
+            ]),
+        );
+        volume.name = home_name();
+        volume.scope = Some(bollard::models::VolumeScopeEnum::LOCAL);
+        volume.labels = HashMap::from([
+            ("openshell.ai/sandbox-attachable".into(), "true".into()),
+            (
+                "openshell.ai/sandbox-attachable-workspace".into(),
+                "team-a".into(),
+            ),
+        ]);
+        volume
+    }
+
+    /// A Docker API stub that answers `GET .../volumes/<name>` for `volume`
+    /// and 404 for anything else.
+    async fn docker_serving(volume: bollard::models::Volume) -> Arc<Docker> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::to_string(&volume).unwrap();
+        let path = format!("/volumes/{}", volume.name);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                let path = path.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&raw);
+                    let line = head.lines().next().unwrap_or("").to_string();
+                    let (status, payload) = if line.starts_with("GET ")
+                        && line.split(' ').nth(1).is_some_and(|p| p.ends_with(&path))
+                    {
+                        ("200 OK", body)
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"message":"no such volume"}"#.to_string(),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Arc::new(
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap(),
+        )
+    }
+
+    fn config(trusted: bool) -> DockerDriverRuntimeConfig {
+        let mut config = runtime_config();
+        config.resource_admission =
+            openshell_core::resource_admission::ResourceAdmissionConfig::default();
+        config.trusted_agent_data = trusted.then(|| TrustedAgentDataConfig {
+            root: ROOT.into(),
+            target: TARGET.into(),
+        });
+        config
+    }
+
+    async fn driver(trusted: bool) -> DockerComputeDriver {
+        let mut driver = test_driver_with_config(config(trusted));
+        driver.docker = docker_serving(home_volume()).await;
+        driver
+    }
+
+    fn mounts(value: serde_json::Value) -> DockerSandboxDriverConfig {
+        serde_json::from_value(serde_json::json!({ "mounts": value })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_admits_the_connect_home_at_its_target_without_bind_mounts() {
+        let name = home_name();
+        let rw = mounts(serde_json::json!([
+            {"type": "volume", "source": name, "target": TARGET, "read_only": false, "no_copy": true}
+        ]));
+        assert!(!driver(true).await.config.enable_bind_mounts);
+        driver(true)
+            .await
+            .validate_user_volume_mounts_available(&rw, "team-a")
+            .await
+            .unwrap();
+        let error = driver(false)
+            .await
+            .validate_user_volume_mounts_available(&rw, "team-a")
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("enable_bind_mounts = true"),
+            "{error}"
+        );
+        for refused in [
+            serde_json::json!([{"type": "volume", "source": name, "target": "/sandbox", "read_only": false}]),
+            serde_json::json!([{"type": "volume", "source": name, "target": TARGET, "read_only": true}]),
+            serde_json::json!([{"type": "volume", "source": name, "target": TARGET, "read_only": false, "subpath": "d"}]),
+            serde_json::json!([
+                {"type": "volume", "source": name, "target": TARGET, "read_only": false},
+                {"type": "volume", "source": name, "target": "/sandbox/other", "read_only": false}
+            ]),
+        ] {
+            assert!(
+                driver(true)
+                    .await
+                    .validate_user_volume_mounts_available(&mounts(refused.clone()), "team-a")
+                    .await
+                    .is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    fn container(
+        mounts: Vec<bollard::models::MountPoint>,
+    ) -> bollard::models::ContainerInspectResponse {
+        let identities = serde_json::json!({ home_name(): docker_volume_identity(&home_volume()) });
+        bollard::models::ContainerInspectResponse {
+            config: Some(bollard::models::ContainerConfig {
+                labels: Some(HashMap::from([
+                    (LABEL_SANDBOX_WORKSPACE.to_string(), "team-a".to_string()),
+                    (LABEL_SANDBOX_ID.to_string(), "sbx-agent-data".to_string()),
+                    (
+                        openshell_core::resource_admission::IDENTITIES_LABEL.to_string(),
+                        identities.to_string(),
+                    ),
+                    (
+                        openshell_core::resource_admission::CONFIG_USED_LABEL.to_string(),
+                        "true".to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            }),
+            mounts: Some(mounts),
+            ..Default::default()
+        }
+    }
+
+    fn home_mount(destination: &str, rw: bool) -> bollard::models::MountPoint {
+        bollard::models::MountPoint {
+            typ: Some(bollard::models::MountPointTypeEnum::VOLUME),
+            name: Some(home_name()),
+            destination: Some(destination.to_string()),
+            rw: Some(rw),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn readmission_admits_the_connect_home_and_nothing_else() {
+        driver(true)
+            .await
+            .admit_container_resources(&container(vec![home_mount(TARGET, true)]))
+            .await
+            .unwrap();
+        let error = driver(false)
+            .await
+            .admit_container_resources(&container(vec![home_mount(TARGET, true)]))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("bind-backed volume is disabled"),
+            "{error}"
+        );
+        for mounts in [
+            vec![home_mount("/sandbox", true)],
+            vec![home_mount(TARGET, false)],
+            vec![home_mount(TARGET, true), home_mount("/sandbox/other", true)],
+        ] {
+            let error = driver(true)
+                .await
+                .admit_container_resources(&container(mounts.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains("bind-backed volume is disabled"),
+                "{mounts:?} {error}"
+            );
+        }
+    }
 }
