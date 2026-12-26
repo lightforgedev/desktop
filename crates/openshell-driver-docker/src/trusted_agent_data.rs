@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //! AEGIS Connect agent-data admission (Connect design `agent-data-host-folder.md` §5.2).
 //!
 //! A Connect agent keeps its home in a host folder (`~/.aegis/agent-homes/...`), attached

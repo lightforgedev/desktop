@@ -5571,4 +5571,44 @@ mod trusted_agent_data_admission {
             );
         }
     }
+
+    /// Hugo desktop #4 R1: re-admission reads the create spec's subpath from
+    /// `HostConfig.Mounts`. The home mounted with no subpath (`no_copy` only) is
+    /// admitted; the same mount with a subpath refuses.
+    #[tokio::test]
+    async fn readmission_refuses_a_subpath_of_the_connect_home() {
+        let with_spec = |subpath: Option<&str>| {
+            let mut inspected = container(vec![home_mount(TARGET, true)]);
+            inspected.host_config = Some(bollard::models::HostConfig {
+                mounts: Some(vec![bollard::models::Mount {
+                    target: Some(TARGET.to_string()),
+                    source: Some(home_name()),
+                    typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                    read_only: Some(false),
+                    volume_options: Some(bollard::models::MountVolumeOptions {
+                        no_copy: Some(true),
+                        subpath: subpath.map(str::to_string),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            inspected
+        };
+        driver(true)
+            .await
+            .admit_container_resources(&with_spec(None))
+            .await
+            .unwrap();
+        let error = driver(true)
+            .await
+            .admit_container_resources(&with_spec(Some("d")))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("bind-backed volume is disabled"),
+            "{error}"
+        );
+    }
 }

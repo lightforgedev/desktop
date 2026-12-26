@@ -1650,7 +1650,7 @@ impl DockerComputeDriver {
                                 trusted_agent_data::AgentDataMount {
                                     target: mount.destination.as_deref().unwrap_or_default(),
                                     read_only: mount.rw != Some(true),
-                                    subpath: None,
+                                    subpath: inspected_volume_subpath(container, name),
                                     mounts_of_volume: container
                                         .mounts
                                         .as_deref()
@@ -5028,6 +5028,23 @@ fn docker_tmpfs_option(option: &str) -> Result<Vec<String>, Status> {
 fn docker_volume_identity(volume: &bollard::models::Volume) -> serde_json::Value {
     serde_json::json!({"name": volume.name, "driver": volume.driver, "options": volume.options,
         "created_at": volume.created_at, "mountpoint": volume.mountpoint})
+}
+
+/// The subpath the container's create spec mounts of volume `name`, read from the
+/// inspected `HostConfig.Mounts` (the inspected `Mounts` carry no subpath). Any
+/// subpath on any mount of the volume is returned, so re-admission refuses it.
+fn inspected_volume_subpath<'a>(
+    container: &'a bollard::models::ContainerInspectResponse,
+    name: &str,
+) -> Option<&'a str> {
+    container
+        .host_config
+        .as_ref()?
+        .mounts
+        .as_deref()?
+        .iter()
+        .filter(|mount| mount.source.as_deref() == Some(name))
+        .find_map(|mount| mount.volume_options.as_ref()?.subpath.as_deref())
 }
 
 fn docker_volume_is_bind_backed(volume: &bollard::models::Volume) -> bool {
