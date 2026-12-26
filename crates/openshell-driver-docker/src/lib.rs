@@ -3419,17 +3419,19 @@ impl DockerComputeDriver {
             )
             .await;
         if let Err(status) = result {
-            // A failed helper may have moved the mount before reporting failure.
-            if status.code() != tonic::Code::FailedPrecondition
-                && let Err(cleanup_error) = self
-                    .run_connected_helper(
-                        Some(&resolved_sandbox_id),
-                        &connected_folders::HelperOp::Detach {
-                            sandbox_id: resolved_sandbox_id.clone(),
-                            name: folder.name.clone(),
-                        },
-                    )
-                    .await
+            // A failed helper may have moved the mount before reporting failure,
+            // and a failed re-attach in the other mode must not leave the
+            // previous mount behind (a downgrade that cannot be verified
+            // detaches), so any failure detaches.
+            if let Err(cleanup_error) = self
+                .run_connected_helper(
+                    Some(&resolved_sandbox_id),
+                    &connected_folders::HelperOp::Detach {
+                        sandbox_id: resolved_sandbox_id.clone(),
+                        name: folder.name.clone(),
+                    },
+                )
+                .await
             {
                 if container_pid != 0 {
                     self.stop_workload_and_confirm(&target).await?;

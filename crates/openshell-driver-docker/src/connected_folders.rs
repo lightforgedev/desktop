@@ -547,6 +547,27 @@ mount_has_mode() {
   esac
 }
 
+# Refuse $1 unless every component of the absolute path is a real directory
+# right now. Each parent is read (readdir) first: on Docker Desktop the virtiofs
+# dentry cache (entry_timeout=3600) answers stat and lstat from stale entries,
+# and only a readdir of the parent refreshes it. Then every component is
+# lstat'ed and any symlink, or any component that cannot be read, is refused.
+check_components() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  rest=${1#/}
+  cur=
+  while [ -n "$rest" ]; do
+    comp=${rest%%/*}
+    if [ "$rest" = "$comp" ]; then rest=; else rest=${rest#*/}; fi
+    [ -n "$comp" ] || return 1
+    ls -a "${cur:-/}" >/dev/null 2>&1 || return 1
+    cur=$cur/$comp
+    [ -d "$cur" ] || return 1
+    [ ! -L "$cur" ] || return 1
+  done
+  [ -n "$cur" ]
+}
+
 prune_share() {
   share=$1
   shift
@@ -631,6 +652,11 @@ case "$op" in
       echo "host folder is not a directory visible to the Docker daemon" >&2
       exit 11
     fi
+    if ! check_components "$src"; then
+      unmount_dir "$dst"
+      echo "host folder path has a symlink or unreadable component" >&2
+      exit 10
+    fi
     real=$(realpath -e "$src" 2>/dev/null || true)
     if [ "$real" != "$src" ]; then
       unmount_dir "$dst"
@@ -688,6 +714,22 @@ case "$op" in
     if [ "$kind" = virtiofs ] && ! mount_matches /proc/self/mountinfo "$dst"; then
       unmount_dir "$dst"
       echo "connected folder mount did not match the expected virtiofs share" >&2
+      exit 17
+    fi
+    # The mount is in place: repeat the path checks, so a component swapped
+    # for a symlink between the first check and the bind is caught, and verify
+    # the resulting mode and the source identity once more. Anything that
+    # changed unmounts the folder and refuses it.
+    if ! check_components "$src" \
+      || [ "$(stat -Lc '%d:%i' "$src" 2>/dev/null || true)" != "$source_identity" ] \
+      || [ "$(stat -Lc '%d:%i' "$dst")" != "$source_identity" ]; then
+      unmount_dir "$dst"
+      echo "host folder changed during connected folder admission" >&2
+      exit 10
+    fi
+    if ! mount_has_mode /proc/self/mountinfo "$dst"; then
+      unmount_dir "$dst"
+      echo "connected folder mount is not in the requested mode" >&2
       exit 17
     fi
     if [ "$pid" != 0 ]; then
@@ -1376,6 +1418,78 @@ prune_share "$share"
         assert!(!check("rwx", "/w/connected/rw-dir"));
         // Prefix of another mount point is not the mount.
         assert!(!check("rw", "/w/connected/rw"));
+    }
+
+    /// Run `check_components` on `path` under `sh`; true when it passes.
+    fn components_pass(path: &str) -> bool {
+        let start = INNER_SCRIPT.find("# BEGIN share functions").unwrap();
+        let end = INNER_SCRIPT.find("# END share functions").unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -eu\n{}\ncheck_components \"$1\"",
+                &INNER_SCRIPT[start..end]
+            ))
+            .arg("sh")
+            .arg(path)
+            .output()
+            .unwrap();
+        output.status.success()
+    }
+
+    #[test]
+    fn path_components_must_be_real_directories() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("docs")).unwrap();
+        std::fs::write(real.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(real.join("docs"), real.join("docs-link")).unwrap();
+        let path = |p: &Path| p.to_str().unwrap().to_string();
+
+        assert!(components_pass(&path(&real.join("docs"))));
+        // A symlink as the final component, or as any parent, is refused.
+        assert!(!components_pass(&path(&real.join("docs-link"))));
+        assert!(!components_pass(&path(&root.join("link").join("docs"))));
+        assert!(!components_pass(&path(&root.join("link"))));
+        // Not a directory, missing, relative, empty components.
+        assert!(!components_pass(&path(&real.join("file"))));
+        assert!(!components_pass(&path(&real.join("absent"))));
+        assert!(!components_pass("real/docs"));
+        assert!(!components_pass(""));
+        assert!(!components_pass(&format!("{}//docs", real.display())));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("docs")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let passes = components_pass(locked.join("docs").to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can read anything; everyone else is refused.
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        assert!(!passes || is_root);
+    }
+
+    #[test]
+    fn the_path_checks_run_before_and_after_the_bind() {
+        // First check before the source is opened and the mount staged, the
+        // repeat after the folder is in the share and its mode is verified.
+        let first = INNER_SCRIPT.find("check_components \"$src\"").unwrap();
+        let open = INNER_SCRIPT.find("exec 9<\"$src\"").unwrap();
+        let bind = INNER_SCRIPT.find("mount --bind \"$source_fd\"").unwrap();
+        let moved = INNER_SCRIPT.find("mount --move").unwrap();
+        let second = INNER_SCRIPT.rfind("check_components \"$src\"").unwrap();
+        assert!(first < open && open < bind && bind < moved && moved < second);
+        assert_eq!(INNER_SCRIPT.matches("check_components \"$src\"").count(), 2);
     }
 
     #[test]

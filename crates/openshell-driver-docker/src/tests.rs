@@ -5488,6 +5488,13 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
 
     let exec = |script: &str| docker_cli(&["exec", &container, "sh", "-c", script]);
     let write = "echo from-sandbox >> /sandbox/connected/docs/probe.txt";
+    // Receipt: the per-mount options of the folder as the sandbox sees them.
+    let receipt = |step: &str| {
+        let (_, line) =
+            exec("grep ' /sandbox/connected/docs ' /proc/self/mountinfo | cut -d' ' -f5-6");
+        println!("RECEIPT {step}: {}", line.trim());
+        line
+    };
 
     // Explicit read-write: the sandbox writes and the host sees it.
     assert!(
@@ -5498,6 +5505,7 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
     );
     let (ok, out) = exec(write);
     assert!(ok, "read-write attach must be writable: {out}");
+    assert!(receipt("RO->RW (read-write attach)").contains(" rw,"));
     assert!(
         fs::read_to_string(host_dir.join("probe.txt"))
             .unwrap()
@@ -5515,6 +5523,7 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
         .expect("downgrade to read-only");
     let (ok, out) = exec(write);
     assert!(!ok && out.contains("Read-only file system"), "{out}");
+    assert!(receipt("RW->RO (read-only re-attach)").contains(" ro,"));
     let (ok, out) = exec("cat /sandbox/connected/docs/probe.txt");
     assert!(ok && out.contains("from-sandbox"), "{out}");
 
@@ -5534,6 +5543,7 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
         !ok && out.contains("Read-only file system"),
         "replay: {out}"
     );
+    assert!(receipt("RW then replay, caller still says read-write").contains(" ro,"));
 
     // A container killed without a clean end, then started again and replayed:
     // read-only, never the previous read-write mount.
@@ -5554,6 +5564,59 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
     assert!(
         !ok && out.contains("Read-only file system"),
         "after kill: {out}"
+    );
+    assert!(receipt("RW, container killed, started, replayed").contains(" ro,"));
+
+    // The gateway's startup settle asks the driver for a read-only attach of
+    // a folder still recorded read-write; the driver verifies the mode.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write before the settle");
+    assert!(receipt("RW before gateway-restart settle").contains(" rw,"));
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect("settle to read-only");
+    assert!(receipt("gateway-restart settle (RW -> verified RO)").contains(" ro,"));
+
+    // A path with a symlinked parent component is refused and nothing mounts.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let via_link = DriverConnectedFolder {
+        name: "via-link".into(),
+        host_path: link.join("docs").to_str().unwrap().into(),
+        read_only: Some(false),
+    };
+    let error = permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &via_link, true)
+        .await
+        .expect_err("symlinked parent component");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+    let (ok, _) = exec("test -e /sandbox/connected/via-link");
+    assert!(!ok);
+
+    // Forced downgrade failure: the folder is swapped for a symlink after the
+    // read-write attach, so the read-only re-attach cannot be verified. It is
+    // refused and the folder ends detached, never left read-write.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write before the swap");
+    assert!(exec(write).0);
+    let moved = root.join("docs-moved");
+    fs::rename(&host_dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &host_dir).unwrap();
+    let error = permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect_err("downgrade must be refused on a swapped folder");
+    println!("RECEIPT forced downgrade failure: {error:?}");
+    let (visible, out) = exec("test -e /sandbox/connected/docs");
+    println!("RECEIPT forced downgrade failure: folder visible in sandbox = {visible}");
+    assert!(
+        !visible,
+        "a folder whose downgrade failed must end detached: {out}"
     );
 
     let (ok, out) = docker_cli(&["rm", "-f", &container]);
