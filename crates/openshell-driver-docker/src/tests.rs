@@ -5332,6 +5332,7 @@ async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
             .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
             .await
             .expect("attach")
+            .live
     );
     let (ok, out) = docker_cli(&[
         "exec",
@@ -5502,6 +5503,7 @@ async fn connected_folder_read_write_is_explicit_and_never_replayed() {
             .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
             .await
             .expect("attach read-write")
+            .live
     );
     let (ok, out) = exec(write);
     assert!(ok, "read-write attach must be writable: {out}");
@@ -5795,10 +5797,13 @@ async fn connected_folder_downgrade_and_detach_revoke_open_writable_references()
         .await
         .expect("downgrade with an open writable fd");
     println!(
-        "RECEIPT downgrade with a writable fd held: live = {live}, container running = {}",
+        "RECEIPT downgrade with a writable fd held: live = {}, workload_stopped = {}, container running = {}",
+        live.live,
+        live.workload_stopped,
         running()
     );
-    assert!(!live, "the busy folder must have stopped the workload");
+    assert!(!live.live, "the busy folder must have stopped the workload");
+    assert!(live.workload_stopped, "the outcome must say it was stopped");
     assert_eq!(
         running(),
         "false",
@@ -5848,7 +5853,37 @@ async fn connected_folder_downgrade_and_detach_revoke_open_writable_references()
     println!("RECEIPT after detach and restart: folder visible = {visible}");
     assert!(!visible);
 
+    // 3. A replay that meets a writable fd stops the workload and says so: the
+    // start path restarts the workload or reports not started, and never a
+    // start with nothing running behind it.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write for the replay case");
+    start_holder();
+    wait_for_holder();
+    let workload_stopped = permissive
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await
+        .expect("replay with an open writable fd");
+    println!(
+        "RECEIPT replay with a writable fd held: workload_stopped = {workload_stopped}, container running = {}",
+        running()
+    );
+    assert!(workload_stopped, "replay must report the stopped workload");
+    assert_eq!(running(), "false");
+    assert!(workload_needs_restart(workload_stopped, false));
+
     let (ok, out) = docker_cli(&["rm", "-f", &container]);
     assert!(ok, "{out}");
     permissive.remove_connected_share(&sandbox_id).await;
+}
+
+#[test]
+fn a_start_restarts_the_workload_replay_stopped_and_only_then() {
+    assert!(workload_needs_restart(true, true));
+    assert!(workload_needs_restart(true, false));
+    // Not running with no report (the flag was lost on an error path).
+    assert!(workload_needs_restart(false, false));
+    assert!(!workload_needs_restart(false, true));
 }

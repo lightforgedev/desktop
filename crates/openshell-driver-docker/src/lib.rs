@@ -660,6 +660,22 @@ struct PendingSandboxRecord {
     task: Option<JoinHandle<()>>,
 }
 
+/// What attaching one connected folder did to the running sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachOutcome {
+    /// The folder is live in a running sandbox.
+    live: bool,
+    /// The attach stopped the workload (a busy folder) to release the mount.
+    workload_stopped: bool,
+}
+
+/// Whether the start of an already running sandbox must start the workload
+/// again after replaying its folders: replay reported stopping it, or the
+/// container is no longer running whatever was reported.
+fn workload_needs_restart(workload_stopped: bool, running: bool) -> bool {
+    workload_stopped || !running
+}
+
 enum RetainedWorkload {
     SameSession,
     Missing,
@@ -3024,15 +3040,61 @@ impl DockerComputeDriver {
                 self.adopt_live_dedicated_supervisor(&container, generation)
                     .await?;
             }
-            if let Err(status) = self
+            let workload_stopped = match self
                 .replay_connected_folders(resolved_sandbox_id, sandbox_name, connected_folders)
                 .await
             {
-                self.stop_workload_and_confirm(&target).await?;
+                Ok(workload_stopped) => workload_stopped,
+                Err(status) => {
+                    self.stop_workload_and_confirm(&target).await?;
+                    self.stop_control_process(resolved_sandbox_id).await;
+                    self.remove_auxiliary_containers_for_sandbox(resolved_sandbox_id)
+                        .await?;
+                    return Err(status);
+                }
+            };
+            // A busy folder stops the workload to release its mount. The
+            // sandbox is then not running: start it again through the normal
+            // stopped-start path once, or report it as not started. Never
+            // report a start with no workload behind it.
+            let running = if connected_folders.is_empty() && !workload_stopped {
+                // Nothing was replayed, so nothing could have stopped it.
+                true
+            } else {
+                self.docker
+                    .inspect_container(&target, None)
+                    .await
+                    .map_err(|error| internal_status("inspect Docker sandbox after replay", error))?
+                    .state
+                    .is_some_and(|state| state.running == Some(true))
+            };
+            if workload_needs_restart(workload_stopped, running) {
+                warn!(
+                    sandbox_id = %resolved_sandbox_id,
+                    workload_stopped,
+                    running,
+                    "Connected folder replay stopped the workload; starting it again"
+                );
                 self.stop_control_process(resolved_sandbox_id).await;
-                self.remove_auxiliary_containers_for_sandbox(resolved_sandbox_id)
-                    .await?;
-                return Err(status);
+                return match Box::pin(self.start_sandbox_with_lifecycle_fence(
+                    sandbox_id,
+                    sandbox_name,
+                    generation,
+                    launch_authentication,
+                    None,
+                    connected_folders,
+                ))
+                .await
+                {
+                    Ok(true) => Ok(true),
+                    Ok(false) => Err(Status::aborted(
+                        "workload_stopped_for_connected_folder: the sandbox is not started",
+                    )),
+                    Err(error) => Err(Status::aborted(format!(
+                        "workload_stopped_for_connected_folder: restart failed: {}",
+                        error.message()
+                    ))),
+                };
             }
             if dedicated {
                 return Ok(true);
@@ -3355,14 +3417,15 @@ impl DockerComputeDriver {
         .await
     }
 
-    /// Attach one folder. Returns whether it is live in a running sandbox.
+    /// Attach one folder. Reports whether it is live in a running sandbox and
+    /// whether the workload had to be stopped to do it.
     async fn attach_connected_folder_inner(
         &self,
         sandbox_id: &str,
         sandbox_name: &str,
         folder: &DriverConnectedFolder,
         lock_lifecycle: bool,
-    ) -> Result<bool, Status> {
+    ) -> Result<AttachOutcome, Status> {
         let runtime = self.connected_folders_runtime()?;
         // Absent means read-only; only an explicit false mounts read-write.
         let read_only = folder.read_only.unwrap_or(true);
@@ -3485,7 +3548,10 @@ impl DockerComputeDriver {
             "Connected folder attached"
         );
         // A busy folder stops the workload, so it is then not live.
-        Ok(container_pid != 0 && !workload_stopped)
+        Ok(AttachOutcome {
+            live: container_pid != 0 && !workload_stopped,
+            workload_stopped,
+        })
     }
 
     async fn detach_connected_folder_inner(
@@ -3494,7 +3560,7 @@ impl DockerComputeDriver {
         sandbox_name: &str,
         folder_name: &str,
         lock_lifecycle: bool,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         self.connected_folders_runtime()?;
         connected_folders::validate_folder_name(folder_name).map_err(Status::invalid_argument)?;
         require_sandbox_identifier(sandbox_id, sandbox_name)?;
@@ -3524,30 +3590,33 @@ impl DockerComputeDriver {
         {
             return Err(Status::not_found("sandbox not found"));
         }
-        self.run_unmounting_helper(
-            &resolved_sandbox_id,
-            &connected_folders::HelperOp::Detach {
-                sandbox_id: resolved_sandbox_id.clone(),
-                name: folder_name.to_string(),
-            },
-        )
-        .await?;
-        info!(sandbox_id = %resolved_sandbox_id, folder = %folder_name, "Connected folder detached");
-        Ok(())
+        let workload_stopped = self
+            .run_unmounting_helper(
+                &resolved_sandbox_id,
+                &connected_folders::HelperOp::Detach {
+                    sandbox_id: resolved_sandbox_id.clone(),
+                    name: folder_name.to_string(),
+                },
+            )
+            .await?;
+        info!(sandbox_id = %resolved_sandbox_id, folder = %folder_name, workload_stopped, "Connected folder detached");
+        Ok(workload_stopped)
     }
 
     /// Re-attach persisted folders after a start. Each folder is re-checked
     /// against policy and the no-symlink rule; failures leave that folder
-    /// detached and are logged, without failing the start.
+    /// detached and are logged, without failing the start. Returns whether
+    /// any folder had to stop the running workload (a busy mount); the caller
+    /// must then restart it or report the sandbox as not started.
     async fn replay_connected_folders(
         &self,
         sandbox_id: &str,
         sandbox_name: &str,
         folders: &[DriverConnectedFolder],
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         if self.config.connected_folders.is_none() {
             return if folders.is_empty() {
-                Ok(())
+                Ok(false)
             } else {
                 Err(Status::failed_precondition(
                     "connected folders are disabled",
@@ -3571,28 +3640,38 @@ impl DockerComputeDriver {
             },
         )
         .await?;
+        let mut workload_stopped = false;
         for folder in folders {
             // Replay never restores read-write, whatever the caller sent: a
             // session's consent does not outlive the session.
             let folder = &connected_folders::for_replay(folder);
-            if let Err(error) = self
+            match self
                 .attach_connected_folder_inner(sandbox_id, sandbox_name, folder, false)
                 .await
             {
-                warn!(
-                    sandbox_id,
-                    folder = %folder.name,
-                    error = %error.message(),
-                    "Connected folder not re-attached; detaching any existing mount"
-                );
-                // Mounts in the daemon survive a sandbox stop/start and a
-                // gateway restart. A folder that no longer passes policy or
-                // the no-symlink check must not stay visible.
-                self.detach_connected_folder_inner(sandbox_id, sandbox_name, &folder.name, false)
-                    .await?;
+                Ok(outcome) => workload_stopped |= outcome.workload_stopped,
+                Err(error) => {
+                    warn!(
+                        sandbox_id,
+                        folder = %folder.name,
+                        error = %error.message(),
+                        "Connected folder not re-attached; detaching any existing mount"
+                    );
+                    // Mounts in the daemon survive a sandbox stop/start and a
+                    // gateway restart. A folder that no longer passes policy or
+                    // the no-symlink check must not stay visible.
+                    workload_stopped |= self
+                        .detach_connected_folder_inner(
+                            sandbox_id,
+                            sandbox_name,
+                            &folder.name,
+                            false,
+                        )
+                        .await?;
+                }
             }
         }
-        Ok(())
+        Ok(workload_stopped)
     }
 
     /// Remove the share after deletion while holding that sandbox's gate.
@@ -4447,7 +4526,7 @@ impl ComputeDriver for DockerComputeDriver {
             .folder
             .ok_or_else(|| Status::invalid_argument("folder is required"))?;
         let driver = self.clone();
-        let live = tokio::spawn(async move {
+        let outcome = tokio::spawn(async move {
             driver
                 .attach_connected_folder_inner(&request.sandbox_id, &request.name, &folder, true)
                 .await
@@ -4456,7 +4535,10 @@ impl ComputeDriver for DockerComputeDriver {
         .map_err(|error| {
             Status::internal(format!("connected folder attach task failed: {error}"))
         })??;
-        Ok(Response::new(AttachConnectedFolderResponse { live }))
+        // `live` is false when the attach had to stop the workload.
+        Ok(Response::new(AttachConnectedFolderResponse {
+            live: outcome.live,
+        }))
     }
 
     async fn detach_connected_folder(
