@@ -3311,7 +3311,7 @@ impl DockerComputeDriver {
     }
 
     /// Run a helper operation that unmounts. The helper unmounts without
-    /// MNT_DETACH, so a process in the sandbox that still has a writable fd or
+    /// `MNT_DETACH`, so a process in the sandbox that still has a writable fd or
     /// working directory under the folder makes it fail as busy. Then the
     /// workload is stopped, which ends every such reference, and the
     /// operation is retried once without the in-sandbox check (the sandbox is
