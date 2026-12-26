@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Connected folders: read-only host folders attached to running Docker
-//! sandboxes without a restart.
+//! Connected folders: host folders attached to running Docker sandboxes
+//! without a restart. Read-only unless the attach explicitly asks otherwise.
 //!
 //! Every sandbox created while the feature is enabled gets one driver-owned
 //! bind of `/var/lib/openshell-connected/<sandbox_id>` (a path inside the
@@ -11,9 +11,11 @@
 //!
 //! Attach runs a short-lived privileged helper container that enters the
 //! daemon's mount namespace and binds the host folder into a private stage
-//! directory, remounts it read-only, makes it private and moves it into the
-//! share. The running sandbox receives an already read-only mount through
-//! propagation. Detach lazily unmounts it.
+//! directory, remounts it read-only (skipped only for an explicit read-write
+//! attach), makes it private and moves it into the share. The running sandbox
+//! receives the already staged mount through propagation, and the helper
+//! verifies its mode there. Re-attaching a folder in the other mode replaces
+//! the mount. Detach lazily unmounts it.
 //!
 //! The helper never receives a shell string built from input: it runs a fixed
 //! script and every value is a separate, driver-validated argv entry.
@@ -29,6 +31,7 @@ use bollard::models::{
 };
 use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder};
 use futures::StreamExt;
+use openshell_core::proto::compute::v1::DriverConnectedFolder;
 use tonic::Status;
 
 /// Root of the per-sandbox share directories inside the daemon's mount namespace.
@@ -446,6 +449,16 @@ pub(crate) fn inspected_share_target(
     Ok(Some(target))
 }
 
+/// The folder as replay attaches it: always read-only, whatever the caller
+/// sent. Read-write is a per-session consent and is never restored.
+#[must_use]
+pub fn for_replay(folder: &DriverConnectedFolder) -> DriverConnectedFolder {
+    DriverConnectedFolder {
+        read_only: Some(true),
+        ..folder.clone()
+    }
+}
+
 /// Outer script, run by the helper image's `sh`. `$1` is the inner script.
 /// It locates the single `dockerd` process and enters its mount namespace.
 const OUTER_SCRIPT: &str = r#"set -eu
@@ -511,6 +524,48 @@ mount_is_read_only() {
     flags=$opts
   done < "$1"
   case ",$flags," in *,ro,*) return 0 ;; *) return 1 ;; esac
+}
+
+# True when the mount at $2 in mountinfo file $1 is present and writable (its
+# per-mount options carry rw). A missing mount is not writable.
+mount_is_read_write() {
+  flags=
+  while read -r _ _ _ _ mp opts _; do
+    [ "$mp" = "$2" ] || continue
+    flags=$opts
+  done < "$1"
+  case ",$flags," in *,rw,*) return 0 ;; *) return 1 ;; esac
+}
+
+# True when the mount at $2 in mountinfo file $1 has the requested $mode:
+# read-only for ro, writable for rw. Any other mode never matches.
+mount_has_mode() {
+  case "$mode" in
+    ro) mount_is_read_only "$1" "$2" ;;
+    rw) mount_is_read_write "$1" "$2" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Refuse $1 unless every component of the absolute path is a real directory
+# right now. Each parent is read (readdir) first: on Docker Desktop the virtiofs
+# dentry cache (entry_timeout=3600) answers stat and lstat from stale entries,
+# and only a readdir of the parent refreshes it. Then every component is
+# lstat'ed and any symlink, or any component that cannot be read, is refused.
+check_components() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  rest=${1#/}
+  cur=
+  while [ -n "$rest" ]; do
+    comp=${rest%%/*}
+    if [ "$rest" = "$comp" ]; then rest=; else rest=${rest#*/}; fi
+    [ -n "$comp" ] || return 1
+    ls -a "${cur:-/}" >/dev/null 2>&1 || return 1
+    cur=$cur/$comp
+    [ -d "$cur" ] || return 1
+    [ ! -L "$cur" ] || return 1
+  done
+  [ -n "$cur" ]
 }
 
 prune_share() {
@@ -579,7 +634,8 @@ case "$op" in
     ensure_share "$1"
     ;;
   attach)
-    id=$1; name=$2; src=$3; pid=$4; target=$5; kind=$6
+    id=$1; name=$2; src=$3; pid=$4; target=$5; kind=$6; mode=$7
+    case "$mode" in ro|rw) ;; *) echo "unknown connected folder mode" >&2; exit 2 ;; esac
     dst=$ROOT/$id/$name
     if [ "$kind" = virtiofs ]; then
       if ! find_share "$src" /proc/self/mountinfo; then
@@ -595,6 +651,11 @@ case "$op" in
       unmount_dir "$dst"
       echo "host folder is not a directory visible to the Docker daemon" >&2
       exit 11
+    fi
+    if ! check_components "$src"; then
+      unmount_dir "$dst"
+      echo "host folder path has a symlink or unreadable component" >&2
+      exit 10
     fi
     real=$(realpath -e "$src" 2>/dev/null || true)
     if [ "$real" != "$src" ]; then
@@ -615,8 +676,9 @@ case "$op" in
     ensure_share "$id"
     if mountpoint -q "$dst"; then
       if [ "$(stat -Lc '%d:%i' "$dst")" != "$source_identity" ] \
-        || ! mount_is_read_only /proc/self/mountinfo "$dst" \
+        || ! mount_has_mode /proc/self/mountinfo "$dst" \
         || { [ "$kind" = virtiofs ] && ! mount_matches /proc/self/mountinfo "$dst"; }; then
+        # A mount in the other mode is replaced, never changed in place.
         unmount_dir "$dst"
       fi
     fi
@@ -625,16 +687,18 @@ case "$op" in
       unmount_dir "$stage"
       mkdir -p "$stage"
       mount --bind "$source_fd" "$stage"
-      if ! mount -o remount,bind,ro "$stage"; then
-        unmount_dir "$stage"
-        echo "failed to make connected folder read-only" >&2
-        exit 14
+      if [ "$mode" = ro ]; then
+        if ! mount -o remount,bind,ro "$stage"; then
+          unmount_dir "$stage"
+          echo "failed to make connected folder read-only" >&2
+          exit 14
+        fi
       fi
       if [ "$(stat -Lc '%d:%i' "$stage")" != "$source_identity" ] \
-        || ! mount_is_read_only /proc/self/mountinfo "$stage" \
+        || ! mount_has_mode /proc/self/mountinfo "$stage" \
         || { [ "$kind" = virtiofs ] && ! mount_matches /proc/self/mountinfo "$stage"; }; then
         unmount_dir "$stage"
-        echo "staged mount did not match the admitted read-only folder" >&2
+        echo "staged mount did not match the admitted folder and mode" >&2
         exit 17
       fi
       mount --make-private "$stage"
@@ -652,10 +716,26 @@ case "$op" in
       echo "connected folder mount did not match the expected virtiofs share" >&2
       exit 17
     fi
+    # The mount is in place: repeat the path checks, so a component swapped
+    # for a symlink between the first check and the bind is caught, and verify
+    # the resulting mode and the source identity once more. Anything that
+    # changed unmounts the folder and refuses it.
+    if ! check_components "$src" \
+      || [ "$(stat -Lc '%d:%i' "$src" 2>/dev/null || true)" != "$source_identity" ] \
+      || [ "$(stat -Lc '%d:%i' "$dst")" != "$source_identity" ]; then
+      unmount_dir "$dst"
+      echo "host folder changed during connected folder admission" >&2
+      exit 10
+    fi
+    if ! mount_has_mode /proc/self/mountinfo "$dst"; then
+      unmount_dir "$dst"
+      echo "connected folder mount is not in the requested mode" >&2
+      exit 17
+    fi
     if [ "$pid" != 0 ]; then
-      if ! mount_is_read_only "/proc/$pid/mountinfo" "$target/$name"; then
+      if ! mount_has_mode "/proc/$pid/mountinfo" "$target/$name"; then
         unmount_dir "$dst"
-        echo "connected folder did not propagate read-only into the sandbox" >&2
+        echo "connected folder did not propagate into the sandbox in the requested mode" >&2
         exit 13
       fi
       if [ "$kind" = virtiofs ] \
@@ -702,6 +782,8 @@ pub enum HelperOp {
         container_pid: i64,
         container_target: String,
         virtiofs: bool,
+        /// Mount mode. False only for an explicit read-write attach.
+        read_only: bool,
     },
     /// Detach one folder.
     Detach { sandbox_id: String, name: String },
@@ -741,6 +823,7 @@ impl HelperOp {
                 container_pid,
                 container_target,
                 virtiofs,
+                read_only,
             } => command.extend([
                 "attach".into(),
                 sandbox_id.clone(),
@@ -749,6 +832,7 @@ impl HelperOp {
                 container_pid.to_string(),
                 container_target.clone(),
                 if *virtiofs { "virtiofs" } else { "native" }.into(),
+                if *read_only { "ro" } else { "rw" }.into(),
             ]),
             Self::Detach { sandbox_id, name } => {
                 command.extend(["detach".into(), sandbox_id.clone(), name.clone()]);
@@ -1311,6 +1395,133 @@ prune_share "$share"
     }
 
     #[test]
+    fn mount_mode_requires_the_exact_target_and_the_requested_mode() {
+        let mountinfo = concat!(
+            "1 0 8:1 / /w/connected/ro-dir ro,nosuid - ext4 /dev/root rw\n",
+            "2 0 8:1 / /w/connected/rw-dir rw,nosuid - ext4 /dev/root rw\n",
+        );
+        let check = |mode: &str, target: &str| {
+            run_share_functions(
+                mountinfo,
+                &format!("mode={mode}; mount_has_mode \"$1\" {target}"),
+            )
+            .0
+        };
+        assert!(check("ro", "/w/connected/ro-dir"));
+        assert!(!check("ro", "/w/connected/rw-dir"));
+        assert!(check("rw", "/w/connected/rw-dir"));
+        assert!(!check("rw", "/w/connected/ro-dir"));
+        // A missing mount has neither mode, and an unknown mode never matches.
+        assert!(!check("ro", "/w/connected/absent"));
+        assert!(!check("rw", "/w/connected/absent"));
+        assert!(!check("", "/w/connected/rw-dir"));
+        assert!(!check("rwx", "/w/connected/rw-dir"));
+        // Prefix of another mount point is not the mount.
+        assert!(!check("rw", "/w/connected/rw"));
+    }
+
+    /// Run `check_components` on `path` under `sh`; true when it passes.
+    fn components_pass(path: &str) -> bool {
+        let start = INNER_SCRIPT.find("# BEGIN share functions").unwrap();
+        let end = INNER_SCRIPT.find("# END share functions").unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -eu\n{}\ncheck_components \"$1\"",
+                &INNER_SCRIPT[start..end]
+            ))
+            .arg("sh")
+            .arg(path)
+            .output()
+            .unwrap();
+        output.status.success()
+    }
+
+    #[test]
+    fn path_components_must_be_real_directories() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("docs")).unwrap();
+        std::fs::write(real.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(real.join("docs"), real.join("docs-link")).unwrap();
+        let path = |p: &Path| p.to_str().unwrap().to_string();
+
+        assert!(components_pass(&path(&real.join("docs"))));
+        // A symlink as the final component, or as any parent, is refused.
+        assert!(!components_pass(&path(&real.join("docs-link"))));
+        assert!(!components_pass(&path(&root.join("link").join("docs"))));
+        assert!(!components_pass(&path(&root.join("link"))));
+        // Not a directory, missing, relative, empty components.
+        assert!(!components_pass(&path(&real.join("file"))));
+        assert!(!components_pass(&path(&real.join("absent"))));
+        assert!(!components_pass("real/docs"));
+        assert!(!components_pass(""));
+        assert!(!components_pass(&format!("{}//docs", real.display())));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("docs")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let passes = components_pass(locked.join("docs").to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can read anything; everyone else is refused.
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        assert!(!passes || is_root);
+    }
+
+    #[test]
+    fn the_path_checks_run_before_and_after_the_bind() {
+        // First check before the source is opened and the mount staged, the
+        // repeat after the folder is in the share and its mode is verified.
+        let first = INNER_SCRIPT.find("check_components \"$src\"").unwrap();
+        let open = INNER_SCRIPT.find("exec 9<\"$src\"").unwrap();
+        let bind = INNER_SCRIPT.find("mount --bind \"$source_fd\"").unwrap();
+        let moved = INNER_SCRIPT.find("mount --move").unwrap();
+        let second = INNER_SCRIPT.rfind("check_components \"$src\"").unwrap();
+        assert!(first < open && open < bind && bind < moved && moved < second);
+        assert_eq!(INNER_SCRIPT.matches("check_components \"$src\"").count(), 2);
+    }
+
+    #[test]
+    fn the_read_only_remount_is_skipped_only_for_mode_rw() {
+        // The remount sits inside the mode gate and the staged mount is
+        // verified in whichever mode was asked for.
+        let gate = INNER_SCRIPT
+            .find("if [ \"$mode\" = ro ]; then\n        if ! mount -o remount,bind,ro")
+            .expect("remount is gated on the mode");
+        let remount = INNER_SCRIPT.find("mount -o remount,bind,ro").unwrap();
+        assert!(gate < remount);
+        assert_eq!(INNER_SCRIPT.matches("mount -o remount,bind,ro").count(), 1);
+        assert!(INNER_SCRIPT.contains("case \"$mode\" in ro|rw) ;; *)"));
+        assert!(!INNER_SCRIPT.contains("mount_is_read_only /proc/self/mountinfo \"$dst\""));
+    }
+
+    #[test]
+    fn replay_is_always_read_only() {
+        for read_only in [None, Some(true), Some(false)] {
+            let folder = DriverConnectedFolder {
+                name: "docs".into(),
+                host_path: "/Users/dev/docs".into(),
+                read_only,
+            };
+            let replayed = for_replay(&folder);
+            assert_eq!(replayed.read_only, Some(true));
+            assert_eq!(replayed.name, "docs");
+            assert_eq!(replayed.host_path, "/Users/dev/docs");
+        }
+    }
+
+    #[test]
     fn share_mount_is_read_only_rslave_at_workspace_connected() {
         let mount = share_mount("abc-123", "/sandbox").unwrap();
         assert_eq!(
@@ -1339,6 +1550,7 @@ prune_share "$share"
             container_pid: 42,
             container_target: "/sandbox/connected".into(),
             virtiofs: true,
+            read_only: true,
         };
         let command = op.command();
         assert_eq!(&command[..2], &["/bin/sh", "-c"]);
@@ -1353,9 +1565,22 @@ prune_share "$share"
                 "/host_mnt/Users/dev/my docs; rm -rf /",
                 "42",
                 "/sandbox/connected",
-                "virtiofs"
+                "virtiofs",
+                "ro"
             ]
         );
+        // Only an explicit read-write attach asks the helper for rw.
+        let rw = HelperOp::Attach {
+            sandbox_id: "abc".into(),
+            name: "docs".into(),
+            daemon_source: "/host_mnt/Users/dev/docs".into(),
+            container_pid: 0,
+            container_target: "/sandbox/connected".into(),
+            virtiofs: false,
+            read_only: false,
+        }
+        .command();
+        assert_eq!(rw.last().map(String::as_str), Some("rw"));
         let init = HelperOp::Init {
             virtiofs_sources: vec!["/run/host_virtiofs/Users/dev".into()],
         }

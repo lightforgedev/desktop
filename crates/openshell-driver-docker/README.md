@@ -23,8 +23,9 @@ and `--otlp-agent-protocol`.
 
 ## Connected Folders
 
-Connected folders attach read-only host folders to a running sandbox without a
-restart. They are off by default and independent of `enable_bind_mounts`:
+Connected folders attach host folders to a running sandbox without a restart.
+They are read-only unless the gateway's attach explicitly says otherwise (see
+Read-write below). They are off by default and independent of `enable_bind_mounts`:
 
 ```toml
 [openshell.drivers.docker]
@@ -44,6 +45,17 @@ namespace) at `<workspace>/connected`, read-only with `rslave` propagation.
 that binds the open host directory into a private stage, remounts it read-only,
 and verifies its identity before moving it into the share. The sandbox sees
 `<workspace>/connected/<name>` immediately. Detach lazily unmounts it.
+
+Read-write: `DriverConnectedFolder.read_only` is absent or true for a
+read-only mount. Only an explicit `false` makes the helper skip the read-only
+remount (mode `rw`); the staged mount is still verified, by identity and
+(on Docker Desktop) by virtiofs share, and the mount inside the sandbox must
+come through writable. Attaching a folder again in the other mode replaces the
+mount. The gateway decides whether read-write is allowed
+(`connected_folders.allow_read_write`); the driver only honors the flag and
+never restores it: replay (start, recreate, gateway restart) always attaches
+read-only, whatever the request carried. Host path policy, the no-symlink rule
+and the bind-source validation are the same in both modes.
 
 Policy, enforced by the driver at attach and on every replay:
 

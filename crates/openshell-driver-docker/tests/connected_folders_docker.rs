@@ -103,6 +103,7 @@ async fn attach(
             container_pid: container_pid(container),
             container_target: "/sandbox/connected".to_string(),
             virtiofs: host_kind.uses_virtiofs(),
+            read_only: true,
         },
     )
     .await

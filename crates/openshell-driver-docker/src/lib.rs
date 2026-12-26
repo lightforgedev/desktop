@@ -3330,6 +3330,8 @@ impl DockerComputeDriver {
         lock_lifecycle: bool,
     ) -> Result<bool, Status> {
         let runtime = self.connected_folders_runtime()?;
+        // Absent means read-only; only an explicit false mounts read-write.
+        let read_only = folder.read_only.unwrap_or(true);
         connected_folders::validate_folder_name(&folder.name).map_err(Status::invalid_argument)?;
         let host_path = connected_folders::normalize_host_path(&folder.host_path)
             .map_err(Status::invalid_argument)?;
@@ -3412,21 +3414,24 @@ impl DockerComputeDriver {
                     container_pid,
                     container_target,
                     virtiofs: runtime.host_kind.uses_virtiofs(),
+                    read_only,
                 },
             )
             .await;
         if let Err(status) = result {
-            // A failed helper may have moved the mount before reporting failure.
-            if status.code() != tonic::Code::FailedPrecondition
-                && let Err(cleanup_error) = self
-                    .run_connected_helper(
-                        Some(&resolved_sandbox_id),
-                        &connected_folders::HelperOp::Detach {
-                            sandbox_id: resolved_sandbox_id.clone(),
-                            name: folder.name.clone(),
-                        },
-                    )
-                    .await
+            // A failed helper may have moved the mount before reporting failure,
+            // and a failed re-attach in the other mode must not leave the
+            // previous mount behind (a downgrade that cannot be verified
+            // detaches), so any failure detaches.
+            if let Err(cleanup_error) = self
+                .run_connected_helper(
+                    Some(&resolved_sandbox_id),
+                    &connected_folders::HelperOp::Detach {
+                        sandbox_id: resolved_sandbox_id.clone(),
+                        name: folder.name.clone(),
+                    },
+                )
+                .await
             {
                 if container_pid != 0 {
                     self.stop_workload_and_confirm(&target).await?;
@@ -3440,6 +3445,7 @@ impl DockerComputeDriver {
             sandbox_id = %resolved_sandbox_id,
             folder = %folder.name,
             live = container_pid != 0,
+            read_only,
             "Connected folder attached"
         );
         Ok(container_pid != 0)
@@ -3529,6 +3535,9 @@ impl DockerComputeDriver {
         )
         .await?;
         for folder in folders {
+            // Replay never restores read-write, whatever the caller sent: a
+            // session's consent does not outlive the session.
+            let folder = &connected_folders::for_replay(folder);
             if let Err(error) = self
                 .attach_connected_folder_inner(sandbox_id, sandbox_name, folder, false)
                 .await
