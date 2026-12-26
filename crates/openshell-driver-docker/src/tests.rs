@@ -5524,6 +5524,25 @@ mod trusted_agent_data_admission {
                 ])),
                 ..Default::default()
             }),
+            host_config: Some(bollard::models::HostConfig {
+                mounts: Some(
+                    mounts
+                        .iter()
+                        .map(|mount| bollard::models::Mount {
+                            target: mount.destination.clone(),
+                            source: mount.name.clone(),
+                            typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                            read_only: Some(mount.rw != Some(true)),
+                            volume_options: Some(bollard::models::MountVolumeOptions {
+                                no_copy: Some(true),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
             mounts: Some(mounts),
             ..Default::default()
         }
@@ -5574,7 +5593,8 @@ mod trusted_agent_data_admission {
 
     /// Hugo desktop #4 R1: re-admission reads the create spec's subpath from
     /// `HostConfig.Mounts`. The home mounted with no subpath (`no_copy` only) is
-    /// admitted; the same mount with a subpath refuses.
+    /// admitted; the same mount with a subpath refuses, and so does an inspect
+    /// with no retained mount spec (fail closed).
     #[tokio::test]
     async fn readmission_refuses_a_subpath_of_the_connect_home() {
         let with_spec = |subpath: Option<&str>| {
@@ -5601,14 +5621,18 @@ mod trusted_agent_data_admission {
             .admit_container_resources(&with_spec(None))
             .await
             .unwrap();
-        let error = driver(true)
-            .await
-            .admit_container_resources(&with_spec(Some("d")))
-            .await
-            .unwrap_err();
-        assert!(
-            error.message().contains("bind-backed volume is disabled"),
-            "{error}"
-        );
+        let mut no_spec = with_spec(None);
+        no_spec.host_config = None;
+        for (label, inspected) in [("subpath", with_spec(Some("d"))), ("no spec", no_spec)] {
+            let error = driver(true)
+                .await
+                .admit_container_resources(&inspected)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains("bind-backed volume is disabled"),
+                "{label}: {error}"
+            );
+        }
     }
 }
