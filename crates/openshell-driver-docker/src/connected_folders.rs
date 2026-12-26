@@ -594,8 +594,19 @@ ensure_share() {
   mount --make-rshared "$share"
 }
 
+# Unmount $1 without MNT_DETACH. A lazy unmount would leave every open file
+# and working directory under the mount alive and writable, so a new
+# read-only mount would prove nothing. The unmount propagates into the
+# sandbox, and the kernel refuses it (EBUSY) while any process there still
+# holds a reference under the mount: exit 19, and the driver then stops the
+# workload before retrying.
 unmount_dir() {
-  if mountpoint -q "$1"; then umount -l "$1"; fi
+  if mountpoint -q "$1"; then
+    if ! umount "$1"; then
+      echo "connected folder mount is busy" >&2
+      exit 19
+    fi
+  fi
   if [ -d "$1" ]; then rmdir "$1" 2>/dev/null || true; fi
 }
 
@@ -848,6 +859,32 @@ impl HelperOp {
         command
     }
 
+    /// The same operation for a sandbox that is no longer running: an attach
+    /// skips the in-sandbox check (`container_pid` 0).
+    #[must_use]
+    pub fn without_sandbox_check(&self) -> Self {
+        match self {
+            Self::Attach {
+                sandbox_id,
+                name,
+                daemon_source,
+                container_target,
+                virtiofs,
+                read_only,
+                ..
+            } => Self::Attach {
+                sandbox_id: sandbox_id.clone(),
+                name: name.clone(),
+                daemon_source: daemon_source.clone(),
+                container_pid: 0,
+                container_target: container_target.clone(),
+                virtiofs: *virtiofs,
+                read_only: *read_only,
+            },
+            other => other.clone(),
+        }
+    }
+
     fn sandbox_id(&self) -> Option<&str> {
         match self {
             Self::Init { .. } => None,
@@ -860,6 +897,13 @@ impl HelperOp {
     }
 }
 
+/// True for the status [`helper_exit_status`] gives a non-lazy unmount that
+/// the kernel refused because something in the sandbox still holds the mount.
+#[must_use]
+pub fn is_folder_busy(status: &Status) -> bool {
+    status.code() == tonic::Code::Aborted && status.message().starts_with("folder_busy")
+}
+
 /// Map a helper exit code to a gRPC status.
 #[must_use]
 pub fn helper_exit_status(code: i64, log_tail: &str) -> Status {
@@ -870,6 +914,9 @@ pub fn helper_exit_status(code: i64, log_tail: &str) -> Status {
         ),
         11 => Status::failed_precondition(
             "connected folder refused: host path is not a directory visible to Docker (check Docker file sharing)",
+        ),
+        19 => Status::aborted(
+            "folder_busy: a process still holds a reference under the connected folder",
         ),
         13 => Status::failed_precondition(
             "recreate_required: sandbox was created without a working connected folder share",
@@ -1504,6 +1551,16 @@ prune_share "$share"
         assert_eq!(INNER_SCRIPT.matches("mount -o remount,bind,ro").count(), 1);
         assert!(INNER_SCRIPT.contains("case \"$mode\" in ro|rw) ;; *)"));
         assert!(!INNER_SCRIPT.contains("mount_is_read_only /proc/self/mountinfo \"$dst\""));
+    }
+
+    #[test]
+    fn unmounts_are_never_lazy_and_busy_has_its_own_status() {
+        assert!(!INNER_SCRIPT.contains("umount -l"));
+        assert!(!INNER_SCRIPT.contains("umount --lazy"));
+        let busy = helper_exit_status(19, "connected folder mount is busy");
+        assert!(is_folder_busy(&busy), "{busy:?}");
+        assert!(!is_folder_busy(&helper_exit_status(10, "")));
+        assert!(!is_folder_busy(&Status::aborted("other")));
     }
 
     #[test]

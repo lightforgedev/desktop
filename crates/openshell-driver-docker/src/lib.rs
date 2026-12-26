@@ -3310,6 +3310,40 @@ impl DockerComputeDriver {
         })?
     }
 
+    /// Run a helper operation that unmounts. The helper unmounts without
+    /// MNT_DETACH, so a process in the sandbox that still has a writable fd or
+    /// working directory under the folder makes it fail as busy. Then the
+    /// workload is stopped, which ends every such reference, and the
+    /// operation is retried once without the in-sandbox check (the sandbox is
+    /// no longer running). A second failure is returned. Returns whether the
+    /// workload had to be stopped.
+    async fn run_unmounting_helper(
+        &self,
+        sandbox_id: &str,
+        op: &connected_folders::HelperOp,
+    ) -> Result<bool, Status> {
+        match self.run_connected_helper(Some(sandbox_id), op).await {
+            Err(status) if connected_folders::is_folder_busy(&status) => {
+                warn!(
+                    sandbox_id,
+                    "Connected folder is in use; stopping the sandbox workload to release it"
+                );
+                let container = self
+                    .find_managed_container_summary(sandbox_id, "")
+                    .await?
+                    .ok_or_else(|| Status::not_found("sandbox not found"))?;
+                let target = summary_container_target(&container)
+                    .ok_or_else(|| Status::not_found("sandbox not found"))?;
+                self.stop_workload_and_confirm(&target).await?;
+                self.stop_control_process(sandbox_id).await;
+                self.run_connected_helper(Some(sandbox_id), &op.without_sandbox_check())
+                    .await?;
+                Ok(true)
+            }
+            other => other.map(|()| false),
+        }
+    }
+
     async fn ensure_connected_share(&self, sandbox_id: &str) -> Result<(), Status> {
         connected_folders::validate_sandbox_id(sandbox_id)?;
         self.run_connected_helper(
@@ -3405,8 +3439,8 @@ impl DockerComputeDriver {
             .filter(|pid| *pid > 0)
             .unwrap_or(0);
         let result = self
-            .run_connected_helper(
-                Some(&resolved_sandbox_id),
+            .run_unmounting_helper(
+                &resolved_sandbox_id,
                 &connected_folders::HelperOp::Attach {
                     sandbox_id: resolved_sandbox_id.clone(),
                     name: folder.name.clone(),
@@ -3418,14 +3452,15 @@ impl DockerComputeDriver {
                 },
             )
             .await;
+        let workload_stopped = matches!(result, Ok(true));
         if let Err(status) = result {
             // A failed helper may have moved the mount before reporting failure,
             // and a failed re-attach in the other mode must not leave the
             // previous mount behind (a downgrade that cannot be verified
             // detaches), so any failure detaches.
             if let Err(cleanup_error) = self
-                .run_connected_helper(
-                    Some(&resolved_sandbox_id),
+                .run_unmounting_helper(
+                    &resolved_sandbox_id,
                     &connected_folders::HelperOp::Detach {
                         sandbox_id: resolved_sandbox_id.clone(),
                         name: folder.name.clone(),
@@ -3444,11 +3479,13 @@ impl DockerComputeDriver {
         info!(
             sandbox_id = %resolved_sandbox_id,
             folder = %folder.name,
-            live = container_pid != 0,
+            live = container_pid != 0 && !workload_stopped,
+            workload_stopped,
             read_only,
             "Connected folder attached"
         );
-        Ok(container_pid != 0)
+        // A busy folder stops the workload, so it is then not live.
+        Ok(container_pid != 0 && !workload_stopped)
     }
 
     async fn detach_connected_folder_inner(
@@ -3487,8 +3524,8 @@ impl DockerComputeDriver {
         {
             return Err(Status::not_found("sandbox not found"));
         }
-        self.run_connected_helper(
-            Some(&resolved_sandbox_id),
+        self.run_unmounting_helper(
+            &resolved_sandbox_id,
             &connected_folders::HelperOp::Detach {
                 sandbox_id: resolved_sandbox_id.clone(),
                 name: folder_name.to_string(),
