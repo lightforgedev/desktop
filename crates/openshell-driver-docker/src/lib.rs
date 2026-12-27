@@ -7,6 +7,8 @@
 
 pub mod connected_folders;
 pub use connected_folders::ConnectedFoldersConfig;
+pub mod trusted_agent_data;
+pub use trusted_agent_data::TrustedAgentDataConfig;
 mod image_update;
 mod isolation;
 pub mod launch;
@@ -286,6 +288,12 @@ pub struct DockerComputeConfig {
     #[serde(default)]
     pub connected_folders: ConnectedFoldersConfig,
 
+    /// AEGIS Connect agent homes: admits exactly a Connect agent-home bind-backed
+    /// volume at its fixed target without `enable_bind_mounts`
+    /// ([`trusted_agent_data::trusted_agent_data_volume`]). Absent: no such admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_agent_data: Option<TrustedAgentDataConfig>,
+
     /// Corporate forward-proxy settings supplied to the supervisor.
     #[serde(flatten)]
     pub upstream_proxy: UpstreamProxyConfig,
@@ -374,6 +382,9 @@ impl DockerComputeConfig {
         self.upstream_proxy.validate().map_err(Error::config)?;
         validate_docker_proxy_auth_file(&self.upstream_proxy)?;
         validate_docker_proxy_ca_bundle(self)?;
+        if let Some(trusted) = &self.trusted_agent_data {
+            trusted.validate().map_err(Error::config)?;
+        }
         if self.enable_connected_folders {
             self.connected_folders.validate().map_err(Error::config)?;
         }
@@ -412,6 +423,7 @@ impl Default for DockerComputeConfig {
             enable_bind_mounts: false,
             enable_connected_folders: false,
             connected_folders: ConnectedFoldersConfig::default(),
+            trusted_agent_data: None,
 
             persist_workspace: false,
             upstream_proxy: UpstreamProxyConfig::default(),
@@ -452,6 +464,7 @@ struct DockerDriverRuntimeConfig {
     gpu: DockerGpuRuntimeCapabilities,
     sandbox_pids_limit: Option<std::num::NonZeroI64>,
     enable_bind_mounts: bool,
+    trusted_agent_data: Option<TrustedAgentDataConfig>,
     workspace_storage: workspace::Storage,
     upstream_proxy: UpstreamProxyConfig,
     proxy_ca_bundle: Option<PathBuf>,
@@ -1155,6 +1168,7 @@ impl DockerComputeDriver {
                 gpu,
                 sandbox_pids_limit: docker_config.sandbox_pids_limit,
                 enable_bind_mounts: docker_config.enable_bind_mounts,
+                trusted_agent_data: docker_config.trusted_agent_data.clone(),
                 workspace_storage: if docker_config.persist_workspace {
                     workspace::Storage::Persistent
                 } else {
@@ -1364,7 +1378,14 @@ impl DockerComputeDriver {
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, Status> {
         let mut identities = std::collections::BTreeMap::new();
         for mount in &driver_config.mounts {
-            if let DockerDriverMountConfig::Volume { source, .. } = mount {
+            if let DockerDriverMountConfig::Volume {
+                source,
+                target,
+                read_only,
+                subpath,
+                ..
+            } = mount
+            {
                 match self.docker.inspect_volume(source).await {
                     Ok(volume) => {
                         identities.insert(source.clone(), docker_volume_identity(&volume));
@@ -1377,7 +1398,25 @@ impl DockerComputeDriver {
                                     format!("docker volume '{source}': {}", error.message()),
                                 )
                             })?;
-                        if !self.config.enable_bind_mounts && docker_volume_is_bind_backed(&volume)
+                        let trusted = || {
+                            trusted_agent_data::trusted_agent_data_volume(
+                                &volume,
+                                trusted_agent_data::AgentDataMount {
+                                    target,
+                                    read_only: *read_only,
+                                    subpath: subpath.as_deref(),
+                                    mounts_of_volume: driver_config
+                                        .mounts
+                                        .iter()
+                                        .filter(|other| matches!(other, DockerDriverMountConfig::Volume { source: other, .. } if other == source))
+                                        .count(),
+                                },
+                                self.config.trusted_agent_data.as_ref(),
+                            )
+                        };
+                        if !self.config.enable_bind_mounts
+                            && docker_volume_is_bind_backed(&volume)
+                            && !trusted()
                         {
                             return Err(Status::failed_precondition(format!(
                                 "docker volume '{source}' is backed by a host bind mount and requires enable_bind_mounts = true in [openshell.drivers.docker]"
@@ -1621,7 +1660,40 @@ impl DockerComputeDriver {
                                     format!("docker volume '{name}': {}", error.message()),
                                 )
                             })?;
-                        if !self.config.enable_bind_mounts && docker_volume_is_bind_backed(&volume)
+                        let trusted = || {
+                            // No retained spec of this attachment fails closed; a retained
+                            // subpath is passed on, so the predicate refuses it.
+                            let specs = inspected_volume_specs(
+                                container,
+                                name,
+                                mount.destination.as_deref(),
+                            );
+                            if specs.is_empty() {
+                                return false;
+                            }
+                            let subpath = specs
+                                .iter()
+                                .find_map(|spec| spec.volume_options.as_ref()?.subpath.as_deref());
+                            trusted_agent_data::trusted_agent_data_volume(
+                                &volume,
+                                trusted_agent_data::AgentDataMount {
+                                    target: mount.destination.as_deref().unwrap_or_default(),
+                                    read_only: mount.rw != Some(true),
+                                    subpath,
+                                    mounts_of_volume: container
+                                        .mounts
+                                        .as_deref()
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .filter(|other| other.name.as_deref() == Some(name))
+                                        .count(),
+                                },
+                                self.config.trusted_agent_data.as_ref(),
+                            )
+                        };
+                        if !self.config.enable_bind_mounts
+                            && docker_volume_is_bind_backed(&volume)
+                            && !trusted()
                         {
                             return Err(Status::failed_precondition(
                                 "bind-backed volume is disabled",
@@ -5097,6 +5169,30 @@ fn docker_tmpfs_option(option: &str) -> Result<Vec<String>, Status> {
 fn docker_volume_identity(volume: &bollard::models::Volume) -> serde_json::Value {
     serde_json::json!({"name": volume.name, "driver": volume.driver, "options": volume.options,
         "created_at": volume.created_at, "mountpoint": volume.mountpoint})
+}
+
+/// The create spec's mounts that describe this attachment: volume mounts of
+/// `name` at `destination`, from the inspected `HostConfig.Mounts` (the
+/// inspected `Mounts` carry no subpath). Empty when no retained entry matches
+/// the effective mount, a shape the driver never creates.
+fn inspected_volume_specs<'a>(
+    container: &'a bollard::models::ContainerInspectResponse,
+    name: &str,
+    destination: Option<&str>,
+) -> Vec<&'a Mount> {
+    container
+        .host_config
+        .as_ref()
+        .and_then(|host_config| host_config.mounts.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|mount| {
+            mount.source.as_deref() == Some(name)
+                && destination.is_some()
+                && mount.target.as_deref() == destination
+                && mount.typ == Some(MountTypeEnum::VOLUME)
+        })
+        .collect()
 }
 
 fn docker_volume_is_bind_backed(volume: &bollard::models::Volume) -> bool {
