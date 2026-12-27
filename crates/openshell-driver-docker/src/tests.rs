@@ -5524,16 +5524,16 @@ mod trusted_agent_data_admission {
                 ])),
                 ..Default::default()
             }),
-            host_config: Some(bollard::models::HostConfig {
+            host_config: Some(HostConfig {
                 mounts: Some(
                     mounts
                         .iter()
-                        .map(|mount| bollard::models::Mount {
+                        .map(|mount| Mount {
                             target: mount.destination.clone(),
                             source: mount.name.clone(),
-                            typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                            typ: Some(MountTypeEnum::VOLUME),
                             read_only: Some(mount.rw != Some(true)),
-                            volume_options: Some(bollard::models::MountVolumeOptions {
+                            volume_options: Some(MountVolumeOptions {
                                 no_copy: Some(true),
                                 ..Default::default()
                             }),
@@ -5599,13 +5599,13 @@ mod trusted_agent_data_admission {
     async fn readmission_refuses_a_subpath_of_the_connect_home() {
         let with_spec = |subpath: Option<&str>| {
             let mut inspected = container(vec![home_mount(TARGET, true)]);
-            inspected.host_config = Some(bollard::models::HostConfig {
-                mounts: Some(vec![bollard::models::Mount {
+            inspected.host_config = Some(HostConfig {
+                mounts: Some(vec![Mount {
                     target: Some(TARGET.to_string()),
                     source: Some(home_name()),
-                    typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                    typ: Some(MountTypeEnum::VOLUME),
                     read_only: Some(false),
-                    volume_options: Some(bollard::models::MountVolumeOptions {
+                    volume_options: Some(MountVolumeOptions {
                         no_copy: Some(true),
                         subpath: subpath.map(str::to_string),
                         ..Default::default()

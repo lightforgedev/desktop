@@ -1645,9 +1645,15 @@ impl DockerComputeDriver {
                                 )
                             })?;
                         let trusted = || {
-                            let Some(subpath) = inspected_volume_subpath(container, name) else {
+                            // No retained spec fails closed; any subpath on any
+                            // mount of the volume is passed on, so the predicate refuses it.
+                            let specs = inspected_volume_specs(container, name);
+                            if specs.is_empty() {
                                 return false;
-                            };
+                            }
+                            let subpath = specs
+                                .iter()
+                                .find_map(|spec| spec.volume_options.as_ref()?.subpath.as_deref());
                             trusted_agent_data::trusted_agent_data_volume(
                                 &volume,
                                 trusted_agent_data::AgentDataMount {
@@ -5033,31 +5039,21 @@ fn docker_volume_identity(volume: &bollard::models::Volume) -> serde_json::Value
         "created_at": volume.created_at, "mountpoint": volume.mountpoint})
 }
 
-/// The create spec's subpath for volume `name`, read from the inspected
-/// `HostConfig.Mounts` (the inspected `Mounts` carry no subpath). `None` when the
-/// spec has no mount of the volume (a shape the driver never creates), so
-/// re-admission fails closed; `Some(subpath)` otherwise, where any subpath on any
-/// mount of the volume is returned so the predicate refuses it.
-fn inspected_volume_subpath<'a>(
+/// The create spec's mounts of volume `name`, from the inspected
+/// `HostConfig.Mounts` (the inspected `Mounts` carry no subpath). Empty when the
+/// spec has no mount of the volume, a shape the driver never creates.
+fn inspected_volume_specs<'a>(
     container: &'a bollard::models::ContainerInspectResponse,
     name: &str,
-) -> Option<Option<&'a str>> {
-    let specs: Vec<_> = container
+) -> Vec<&'a Mount> {
+    container
         .host_config
-        .as_ref()?
-        .mounts
-        .as_deref()?
+        .as_ref()
+        .and_then(|host_config| host_config.mounts.as_deref())
+        .unwrap_or_default()
         .iter()
         .filter(|mount| mount.source.as_deref() == Some(name))
-        .collect();
-    if specs.is_empty() {
-        return None;
-    }
-    Some(
-        specs
-            .iter()
-            .find_map(|mount| mount.volume_options.as_ref()?.subpath.as_deref()),
-    )
+        .collect()
 }
 
 fn docker_volume_is_bind_backed(volume: &bollard::models::Volume) -> bool {
