@@ -5594,7 +5594,8 @@ mod trusted_agent_data_admission {
     /// Hugo desktop #4 R1: re-admission reads the create spec's subpath from
     /// `HostConfig.Mounts`. The home mounted with no subpath (`no_copy` only) is
     /// admitted; the same mount with a subpath refuses, and so does an inspect
-    /// with no retained mount spec (fail closed).
+    /// with no retained spec of this attachment (none, another target or
+    /// another mount type: fail closed).
     #[tokio::test]
     async fn readmission_refuses_a_subpath_of_the_connect_home() {
         let with_spec = |subpath: Option<&str>| {
@@ -5623,7 +5624,32 @@ mod trusted_agent_data_admission {
             .unwrap();
         let mut no_spec = with_spec(None);
         no_spec.host_config = None;
-        for (label, inspected) in [("subpath", with_spec(Some("d"))), ("no spec", no_spec)] {
+        let mismatched = |edit: fn(&mut Mount)| {
+            let mut inspected = with_spec(None);
+            for spec in inspected
+                .host_config
+                .as_mut()
+                .unwrap()
+                .mounts
+                .as_mut()
+                .unwrap()
+            {
+                edit(spec);
+            }
+            inspected
+        };
+        for (label, inspected) in [
+            ("subpath", with_spec(Some("d"))),
+            ("no spec", no_spec),
+            (
+                "spec at another target",
+                mismatched(|spec| spec.target = Some("/sandbox/other".to_string())),
+            ),
+            (
+                "spec of another type",
+                mismatched(|spec| spec.typ = Some(MountTypeEnum::BIND)),
+            ),
+        ] {
             let error = driver(true)
                 .await
                 .admit_container_resources(&inspected)

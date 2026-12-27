@@ -1645,9 +1645,13 @@ impl DockerComputeDriver {
                                 )
                             })?;
                         let trusted = || {
-                            // No retained spec fails closed; any subpath on any
-                            // mount of the volume is passed on, so the predicate refuses it.
-                            let specs = inspected_volume_specs(container, name);
+                            // No retained spec of this attachment fails closed; a retained
+                            // subpath is passed on, so the predicate refuses it.
+                            let specs = inspected_volume_specs(
+                                container,
+                                name,
+                                mount.destination.as_deref(),
+                            );
                             if specs.is_empty() {
                                 return false;
                             }
@@ -5039,12 +5043,14 @@ fn docker_volume_identity(volume: &bollard::models::Volume) -> serde_json::Value
         "created_at": volume.created_at, "mountpoint": volume.mountpoint})
 }
 
-/// The create spec's mounts of volume `name`, from the inspected
-/// `HostConfig.Mounts` (the inspected `Mounts` carry no subpath). Empty when the
-/// spec has no mount of the volume, a shape the driver never creates.
+/// The create spec's mounts that describe this attachment: volume mounts of
+/// `name` at `destination`, from the inspected `HostConfig.Mounts` (the
+/// inspected `Mounts` carry no subpath). Empty when no retained entry matches
+/// the effective mount, a shape the driver never creates.
 fn inspected_volume_specs<'a>(
     container: &'a bollard::models::ContainerInspectResponse,
     name: &str,
+    destination: Option<&str>,
 ) -> Vec<&'a Mount> {
     container
         .host_config
@@ -5052,7 +5058,12 @@ fn inspected_volume_specs<'a>(
         .and_then(|host_config| host_config.mounts.as_deref())
         .unwrap_or_default()
         .iter()
-        .filter(|mount| mount.source.as_deref() == Some(name))
+        .filter(|mount| {
+            mount.source.as_deref() == Some(name)
+                && destination.is_some()
+                && mount.target.as_deref() == destination
+                && mount.typ == Some(MountTypeEnum::VOLUME)
+        })
         .collect()
 }
 
