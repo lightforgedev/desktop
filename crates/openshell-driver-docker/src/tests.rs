@@ -1393,6 +1393,7 @@ async fn connected_folder_rpcs_fail_closed_when_disabled() {
             folder: Some(DriverConnectedFolder {
                 name: "docs".into(),
                 host_path: "/Users/dev/docs".into(),
+                read_only: None,
             }),
         }),
     )
@@ -1425,6 +1426,7 @@ async fn connected_folder_attach_enforces_policy_before_docker() {
                 folder: Some(DriverConnectedFolder {
                     name: name.into(),
                     host_path: path.into(),
+                    read_only: None,
                 }),
             }),
         )
@@ -5255,6 +5257,7 @@ async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
     let folder = DriverConnectedFolder {
         name: "docs".into(),
         host_path: host_dir.to_str().unwrap().into(),
+        read_only: None,
     };
 
     let driver_with = |denied: Vec<PathBuf>| {
@@ -5330,6 +5333,7 @@ async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
             .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
             .await
             .expect("attach")
+            .live
     );
     let (ok, out) = docker_cli(&[
         "exec",
@@ -5351,6 +5355,538 @@ async fn connected_folder_replay_policy_refusal_detaches_existing_mount() {
     let (ok, out) = docker_cli(&["rm", "-f", &container]);
     assert!(ok, "{out}");
     strict.remove_connected_share(&sandbox_id).await;
+}
+
+/// Read-write connected folders (vt16x B): writable only after an explicit
+/// read-write attach, replaced by a read-only re-attach, and never restored
+/// by replay, including after a container killed without a clean end.
+#[tokio::test]
+#[ignore = "requires a local Docker daemon with privileged containers"]
+async fn connected_folder_read_write_is_explicit_and_never_replayed() {
+    fn docker_cli(args: &[&str]) -> (bool, String) {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.0])
+                .output();
+        }
+    }
+
+    let socket = detect_socket().expect("local Docker socket");
+    let docker =
+        Docker::connect_with_socket(socket.to_str().unwrap(), 120, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+    let info = docker.info().await.unwrap();
+    let host_kind = connected_folders::DockerHostKind::detect(
+        info.operating_system.as_deref(),
+        info.os_type.as_deref(),
+    )
+    .expect("supported Docker platform");
+
+    let suffix: u32 = rand::random();
+    let sandbox_id = format!("cf-it-{suffix:08x}");
+    let namespace = format!("openshell-cf-it-{suffix:08x}");
+    let container = format!("openshell-cf-it-{suffix:08x}");
+    let _cleanup = Cleanup(container.clone());
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host_dir = root.join("docs");
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
+    // The sandbox user (1000) must be able to write when the mount allows it.
+    for path in [&host_dir, &host_dir.join("probe.txt")] {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o777);
+        fs::set_permissions(path, perms).unwrap();
+    }
+    let folder = DriverConnectedFolder {
+        name: "docs".into(),
+        host_path: host_dir.to_str().unwrap().into(),
+        read_only: Some(false),
+    };
+
+    let driver_with = |denied: Vec<PathBuf>| {
+        let mut config = runtime_config();
+        config.sandbox_namespace.clone_from(&namespace);
+        config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+            policy: ConnectedFoldersConfig {
+                allowed_roots: vec![root.clone()],
+                denied_paths: denied,
+                helper_image: None,
+            }
+            .policy()
+            .unwrap(),
+            host_kind,
+            helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+        }));
+        let mut driver = test_driver_with_config(config);
+        driver.docker = Arc::new(docker.clone());
+        driver
+    };
+    let permissive = driver_with(Vec::new());
+    permissive
+        .ensure_connected_share(&sandbox_id)
+        .await
+        .unwrap();
+
+    let mount = format!(
+        "type=bind,source={},target=/sandbox/connected,readonly,bind-propagation=rslave",
+        connected_folders::share_dir(&sandbox_id)
+    );
+    let (ok, out) = docker_cli(&[
+        "run",
+        "-d",
+        "--name",
+        &container,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--user",
+        "1000:1000",
+        "--label",
+        &format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAMESPACE}={namespace}"),
+        "--label",
+        &format!("{LABEL_ISOLATION_ROLE}={LABEL_ISOLATION_ROLE_SANDBOX}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_ID}={sandbox_id}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAME}={sandbox_id}"),
+        "--label",
+        &format!(
+            "{}={}",
+            connected_folders::LABEL_CONNECTED_FOLDERS,
+            connected_folders::LABEL_CONNECTED_FOLDERS_VALUE
+        ),
+        "--label",
+        &format!(
+            "{}=/sandbox/connected",
+            connected_folders::LABEL_CONNECTED_TARGET
+        ),
+        "--mount",
+        &mount,
+        "alpine:3.22",
+        "sleep",
+        "600",
+    ]);
+    assert!(ok, "{out}");
+
+    let exec = |script: &str| docker_cli(&["exec", &container, "sh", "-c", script]);
+    let write = "echo from-sandbox >> /sandbox/connected/docs/probe.txt";
+    // Receipt: the per-mount options of the folder as the sandbox sees them.
+    let receipt = |step: &str| {
+        let (_, line) =
+            exec("grep ' /sandbox/connected/docs ' /proc/self/mountinfo | cut -d' ' -f5-6");
+        println!("RECEIPT {step}: {}", line.trim());
+        line
+    };
+
+    // Explicit read-write: the sandbox writes and the host sees it.
+    assert!(
+        permissive
+            .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+            .await
+            .expect("attach read-write")
+            .live
+    );
+    let (ok, out) = exec(write);
+    assert!(ok, "read-write attach must be writable: {out}");
+    assert!(receipt("RO->RW (read-write attach)").contains(" rw,"));
+    assert!(
+        fs::read_to_string(host_dir.join("probe.txt"))
+            .unwrap()
+            .contains("from-sandbox")
+    );
+
+    // Re-attaching without read-write replaces the mount: now read-only, same folder.
+    let read_only_folder = DriverConnectedFolder {
+        read_only: None,
+        ..folder.clone()
+    };
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect("downgrade to read-only");
+    let (ok, out) = exec(write);
+    assert!(!ok && out.contains("Read-only file system"), "{out}");
+    assert!(receipt("RW->RO (read-only re-attach)").contains(" ro,"));
+    let (ok, out) = exec("cat /sandbox/connected/docs/probe.txt");
+    assert!(ok && out.contains("from-sandbox"), "{out}");
+
+    // Read-write again, then replay (a start, a recreate or a gateway restart)
+    // restores read-only even though the caller still says read-write.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write again");
+    assert!(exec(write).0);
+    permissive
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await
+        .unwrap();
+    let (ok, out) = exec(write);
+    assert!(
+        !ok && out.contains("Read-only file system"),
+        "replay: {out}"
+    );
+    assert!(receipt("RW then replay, caller still says read-write").contains(" ro,"));
+
+    // A container killed without a clean end, then started again and replayed:
+    // read-only, never the previous read-write mount.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write before the kill");
+    assert!(exec(write).0);
+    let (ok, out) = docker_cli(&["kill", &container]);
+    assert!(ok, "{out}");
+    let (ok, out) = docker_cli(&["start", &container]);
+    assert!(ok, "{out}");
+    permissive
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await
+        .unwrap();
+    let (ok, out) = exec(write);
+    assert!(
+        !ok && out.contains("Read-only file system"),
+        "after kill: {out}"
+    );
+    assert!(receipt("RW, container killed, started, replayed").contains(" ro,"));
+
+    // The gateway's startup settle asks the driver for a read-only attach of
+    // a folder still recorded read-write; the driver verifies the mode.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write before the settle");
+    assert!(receipt("RW before gateway-restart settle").contains(" rw,"));
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect("settle to read-only");
+    assert!(receipt("gateway-restart settle (RW -> verified RO)").contains(" ro,"));
+
+    // A path with a symlinked parent component is refused and nothing mounts.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let via_link = DriverConnectedFolder {
+        name: "via-link".into(),
+        host_path: link.join("docs").to_str().unwrap().into(),
+        read_only: Some(false),
+    };
+    let error = permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &via_link, true)
+        .await
+        .expect_err("symlinked parent component");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+    let (ok, _) = exec("test -e /sandbox/connected/via-link");
+    assert!(!ok);
+
+    // Forced downgrade failure: the folder is swapped for a symlink after the
+    // read-write attach, so the read-only re-attach cannot be verified. It is
+    // refused and the folder ends detached, never left read-write.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write before the swap");
+    assert!(exec(write).0);
+    let moved = root.join("docs-moved");
+    fs::rename(&host_dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &host_dir).unwrap();
+    let error = permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect_err("downgrade must be refused on a swapped folder");
+    println!("RECEIPT forced downgrade failure: {error:?}");
+    let (visible, out) = exec("test -e /sandbox/connected/docs");
+    println!("RECEIPT forced downgrade failure: folder visible in sandbox = {visible}");
+    assert!(
+        !visible,
+        "a folder whose downgrade failed must end detached: {out}"
+    );
+
+    let (ok, out) = docker_cli(&["rm", "-f", &container]);
+    assert!(ok, "{out}");
+    permissive.remove_connected_share(&sandbox_id).await;
+}
+
+/// Revocation (Hugo R2 H3): a downgrade or detach must not leave a writable
+/// reference alive. A process in the sandbox holds a writable fd in a
+/// read-write folder; the non-lazy unmount is refused as busy, the workload
+/// is stopped, and the folder ends read-only (or gone) with the process gone.
+#[tokio::test]
+#[ignore = "requires a local Docker daemon with privileged containers"]
+async fn connected_folder_downgrade_and_detach_revoke_open_writable_references() {
+    fn docker_cli(args: &[&str]) -> (bool, String) {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.0])
+                .output();
+        }
+    }
+
+    let socket = detect_socket().expect("local Docker socket");
+    let docker =
+        Docker::connect_with_socket(socket.to_str().unwrap(), 120, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+    let info = docker.info().await.unwrap();
+    let host_kind = connected_folders::DockerHostKind::detect(
+        info.operating_system.as_deref(),
+        info.os_type.as_deref(),
+    )
+    .expect("supported Docker platform");
+
+    let suffix: u32 = rand::random();
+    let sandbox_id = format!("cf-it-{suffix:08x}");
+    let namespace = format!("openshell-cf-it-{suffix:08x}");
+    let container = format!("openshell-cf-it-{suffix:08x}");
+    let _cleanup = Cleanup(container.clone());
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let host_dir = root.join("docs");
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(host_dir.join("probe.txt"), "v1\n").unwrap();
+    // The sandbox user (1000) must be able to write when the mount allows it.
+    for path in [&host_dir, &host_dir.join("probe.txt")] {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o777);
+        fs::set_permissions(path, perms).unwrap();
+    }
+    let folder = DriverConnectedFolder {
+        name: "docs".into(),
+        host_path: host_dir.to_str().unwrap().into(),
+        read_only: Some(false),
+    };
+
+    let driver_with = |denied: Vec<PathBuf>| {
+        let mut config = runtime_config();
+        config.sandbox_namespace.clone_from(&namespace);
+        config.connected_folders = Some(Arc::new(ConnectedFoldersRuntime {
+            policy: ConnectedFoldersConfig {
+                allowed_roots: vec![root.clone()],
+                denied_paths: denied,
+                helper_image: None,
+            }
+            .policy()
+            .unwrap(),
+            host_kind,
+            helper_image: connected_folders::DEFAULT_HELPER_IMAGE.to_string(),
+        }));
+        let mut driver = test_driver_with_config(config);
+        driver.docker = Arc::new(docker.clone());
+        driver
+    };
+    let permissive = driver_with(Vec::new());
+    permissive
+        .ensure_connected_share(&sandbox_id)
+        .await
+        .unwrap();
+
+    let mount = format!(
+        "type=bind,source={},target=/sandbox/connected,readonly,bind-propagation=rslave",
+        connected_folders::share_dir(&sandbox_id)
+    );
+    let (ok, out) = docker_cli(&[
+        "run",
+        "-d",
+        "--name",
+        &container,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--user",
+        "1000:1000",
+        "--label",
+        &format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAMESPACE}={namespace}"),
+        "--label",
+        &format!("{LABEL_ISOLATION_ROLE}={LABEL_ISOLATION_ROLE_SANDBOX}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_ID}={sandbox_id}"),
+        "--label",
+        &format!("{LABEL_SANDBOX_NAME}={sandbox_id}"),
+        "--label",
+        &format!(
+            "{}={}",
+            connected_folders::LABEL_CONNECTED_FOLDERS,
+            connected_folders::LABEL_CONNECTED_FOLDERS_VALUE
+        ),
+        "--label",
+        &format!(
+            "{}=/sandbox/connected",
+            connected_folders::LABEL_CONNECTED_TARGET
+        ),
+        "--mount",
+        &mount,
+        "alpine:3.22",
+        "sleep",
+        "600",
+    ]);
+    assert!(ok, "{out}");
+
+    let exec = |script: &str| docker_cli(&["exec", &container, "sh", "-c", script]);
+    let read_only_folder = DriverConnectedFolder {
+        read_only: None,
+        ..folder.clone()
+    };
+    let hold = "exec 3>>/sandbox/connected/docs/held.txt; echo before >&3; sleep 300";
+    let host_held = host_dir.join("held.txt");
+    let start_holder = || {
+        let (ok, out) = docker_cli(&["exec", "-d", &container, "sh", "-c", hold]);
+        assert!(ok, "{out}");
+    };
+    let wait_for_holder = || {
+        for _ in 0..50 {
+            if fs::read_to_string(&host_held).is_ok_and(|text| text.contains("before")) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the holder process did not write through its fd");
+    };
+    let running = || {
+        docker_cli(&["inspect", "-f", "{{.State.Running}}", &container])
+            .1
+            .trim()
+            .to_string()
+    };
+
+    // 1. A writable fd is open when the folder is downgraded to read-only.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write");
+    start_holder();
+    wait_for_holder();
+    let live = permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &read_only_folder, true)
+        .await
+        .expect("downgrade with an open writable fd");
+    println!(
+        "RECEIPT downgrade with a writable fd held: live = {}, workload_stopped = {}, container running = {}",
+        live.live,
+        live.workload_stopped,
+        running()
+    );
+    assert!(!live.live, "the busy folder must have stopped the workload");
+    assert!(live.workload_stopped, "the outcome must say it was stopped");
+    assert_eq!(
+        running(),
+        "false",
+        "the holder must be gone with the workload"
+    );
+    let size_after = fs::metadata(&host_held).unwrap().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fs::metadata(&host_held).unwrap().len(),
+        size_after,
+        "no write after revocation"
+    );
+    // The folder that comes back is read-only, and the holder does not.
+    let (ok, out) = docker_cli(&["start", &container]);
+    assert!(ok, "{out}");
+    assert!(
+        exec("grep ' /sandbox/connected/docs ' /proc/self/mountinfo | cut -d' ' -f5-6")
+            .1
+            .contains(" ro,")
+    );
+    let (_, holders) = exec("ps | grep -c '[s]leep 300' || true");
+    println!(
+        "RECEIPT after restart: mount ro, holder processes = {}",
+        holders.trim()
+    );
+    let (ok, out) = exec("echo x >> /sandbox/connected/docs/probe.txt");
+    assert!(!ok && out.contains("Read-only file system"), "{out}");
+
+    // 2. The same for a detach: the folder is gone and the holder with it.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write again");
+    start_holder();
+    permissive
+        .detach_connected_folder_inner(&sandbox_id, &sandbox_id, "docs", true)
+        .await
+        .expect("detach with an open writable fd");
+    println!(
+        "RECEIPT detach with a writable fd held: container running = {}",
+        running()
+    );
+    assert_eq!(running(), "false");
+    let (ok, out) = docker_cli(&["start", &container]);
+    assert!(ok, "{out}");
+    let (visible, _) = exec("test -e /sandbox/connected/docs/probe.txt");
+    println!("RECEIPT after detach and restart: folder visible = {visible}");
+    assert!(!visible);
+
+    // 3. A replay that meets a writable fd stops the workload and says so: the
+    // start path restarts the workload or reports not started, and never a
+    // start with nothing running behind it.
+    permissive
+        .attach_connected_folder_inner(&sandbox_id, &sandbox_id, &folder, true)
+        .await
+        .expect("attach read-write for the replay case");
+    start_holder();
+    wait_for_holder();
+    let workload_stopped = permissive
+        .replay_connected_folders(&sandbox_id, &sandbox_id, std::slice::from_ref(&folder))
+        .await
+        .expect("replay with an open writable fd");
+    println!(
+        "RECEIPT replay with a writable fd held: workload_stopped = {workload_stopped}, container running = {}",
+        running()
+    );
+    assert!(workload_stopped, "replay must report the stopped workload");
+    assert_eq!(running(), "false");
+    assert!(workload_needs_restart(workload_stopped, false));
+
+    let (ok, out) = docker_cli(&["rm", "-f", &container]);
+    assert!(ok, "{out}");
+    permissive.remove_connected_share(&sandbox_id).await;
+}
+
+#[test]
+fn a_start_restarts_the_workload_replay_stopped_and_only_then() {
+    assert!(workload_needs_restart(true, true));
+    assert!(workload_needs_restart(true, false));
+    // Not running with no report (the flag was lost on an error path).
+    assert!(workload_needs_restart(false, false));
+    assert!(!workload_needs_restart(false, true));
 }
 
 // ---- AEGIS Connect agent-data admission (Connect design §5.2) ----

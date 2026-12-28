@@ -154,11 +154,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1798033635,
-        "narHash": "sha256-z9J8A5e1F6pZ98NgBV5ONJqfSoPVA10RlJ4JV/q+MqM=",
+        "lastModified": 1798384525,
+        "narHash": "sha256-76+8TsTO72LHI5sCiGNSHmasgqHYSpSYdIpNS31rtX4=",
         "owner": "lightforgedev",
         "repo": "OpenShell",
-        "rev": "f5ca1466c84289f864b01b6c9f71f45cebe6a7e3",
+        "rev": "55e7ec30f0d3d21ac5b10213f32d52c6570fb11c",
         "type": "github"
       },
       "original": {
