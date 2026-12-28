@@ -4252,6 +4252,55 @@ fn container_name_preserves_id_suffix_for_long_names() {
 }
 
 #[test]
+fn container_name_preserves_connect_workspace_and_agent_slug() {
+    let first = DriverSandbox {
+        id: "d64a810a-586b-4374-8b58-39fba9879784".to_string(),
+        name: "aegis-c-vega-a123b4".to_string(),
+        namespace: "default".to_string(),
+        spec: None,
+        status: None,
+        workspace: "run-a".to_string(),
+    };
+    let second = DriverSandbox {
+        workspace: "run-ab".to_string(),
+        ..first.clone()
+    };
+
+    assert_eq!(
+        container_name_for_sandbox(&first),
+        format!("openshell-run-a--aegis-c-vega-a123b4-{}", first.id)
+    );
+    assert_eq!(
+        container_name_for_sandbox(&second),
+        format!("openshell-run-ab--aegis-c-vega-a123b4-{}", second.id)
+    );
+}
+
+#[test]
+fn container_name_truncates_only_sandbox_name_for_long_workspace() {
+    let sandbox = DriverSandbox {
+        id: "d64a810a-586b-4374-8b58-39fba9879784".to_string(),
+        name: "aegis-c-vega-a123b4".to_string(),
+        namespace: "default".to_string(),
+        spec: None,
+        status: None,
+        // Exercise the driver's length budget independently of the gateway's workspace limit.
+        workspace: format!("run-{}", "w".repeat(133)),
+    };
+
+    let container_name = container_name_for_sandbox(&sandbox);
+
+    assert_eq!(container_name.len(), MAX_CONTAINER_NAME_LEN);
+    assert_eq!(
+        container_name,
+        format!(
+            "openshell-{}--aegis-c-vega-a-{}",
+            sandbox.workspace, sandbox.id
+        )
+    );
+}
+
+#[test]
 fn container_name_empty_sandbox_name_uses_workspace_and_id() {
     let sandbox = DriverSandbox {
         id: "sbx-abc".to_string(),
